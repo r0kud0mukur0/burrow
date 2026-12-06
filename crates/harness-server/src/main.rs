@@ -23,6 +23,7 @@ mod context;
 mod context_tests;
 mod project_scan;
 mod provider_auth;
+mod github;
 mod egress;
 mod mcp;
 mod apple;
@@ -32,10 +33,15 @@ mod sandbox_cfg;
 #[cfg(test)]
 mod sandbox_tests;
 mod secrets;
+mod credentials;
 mod config;
 mod db;
 #[cfg(test)]
 mod e2e_admin_users;
+#[cfg(test)]
+mod e2e_models;
+#[cfg(test)]
+mod e2e_roles;
 #[cfg(test)]
 mod e2e_activity;
 #[cfg(test)]
@@ -48,11 +54,15 @@ mod rag;
 mod meetings;
 mod error;
 mod events;
+mod feedback;
 mod import_openwebui;
+mod imports;
 mod oidc;
 mod runs;
 mod sandboxes;
+mod openshell;
 mod settings;
+mod model_catalog;
 mod sharing;
 mod ship;
 mod projects;
@@ -61,11 +71,18 @@ mod store;
 mod tailscale;
 mod tls;
 mod tools;
+mod user_questions;
+mod task_status;
+mod tool_policy;
 mod provider_bridge;
+mod tool_bridge;
+mod cloud_api;
+mod roles;
 mod tool_dispatch;
 #[cfg(test)]
 mod code_mode_tests;
 mod workspace;
+mod whatsapp;
 
 use std::{io::BufRead, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -103,6 +120,8 @@ pub struct Inner {
     /// Google sign-in (None = not configured).
     pub google: Option<Arc<oidc::Google>>,
     pub apple: Option<Arc<apple::Apple>>,
+    /// WhatsApp linked-device connections, one per linked account.
+    pub whatsapp: Arc<whatsapp::Hub>,
 }
 
 impl std::ops::Deref for AppState {
@@ -242,6 +261,10 @@ async fn serve() -> anyhow::Result<()> {
         tracing::warn!(orphaned, "marked runs left over from a previous process as failed");
     }
     autonomy::scheduler::recover(&db).await?;
+    let interrupted = imports::sweep_interrupted(&db).await?;
+    if interrupted > 0 {
+        tracing::info!("marked {interrupted} interrupted imports as failed");
+    }
     if accounts::count_users(&db).await? == 0 {
         tracing::warn!("no accounts yet: run `harness create-admin --email you@example.com`");
     }
@@ -287,6 +310,7 @@ async fn serve() -> anyhow::Result<()> {
         rag,
         google,
         apple,
+        whatsapp: Default::default(),
         runs: Default::default(),
         events: Default::default(),
         approvals: Default::default(),
@@ -303,17 +327,20 @@ async fn serve() -> anyhow::Result<()> {
     state.approvals.set_hook(Arc::new(move |owner, event| {
         let Some(inner) = weak.upgrade() else { return };
         let state = AppState(inner);
+        let question = event["tool"] == user_questions::TOOL;
         let body = event["summary"].as_str().unwrap_or("A tool needs approval.").to_string();
+        if question { whatsapp::on_question(&state, owner, event); }
         let conversation_id: Option<uuid::Uuid> = event["conversation_id"].as_str().and_then(|v| v.parse().ok());
         let run_id: Option<uuid::Uuid> = event["run_id"].as_str().and_then(|v| v.parse().ok());
         tokio::spawn(async move {
             let item = autonomy::inbox::NewItem {
                 kind: "notice",
-                title: "Approval needed",
+                title: if question { "Question for you" } else { "Approval needed" },
                 body: &body,
                 conversation_id,
                 run_id,
                 schedule_id: None,
+                import_id: None,
             };
             if let Err(e) = autonomy::inbox::deliver(&state, owner, item, true).await {
                 tracing::warn!(error = format!("{e:#}"), "approval inbox delivery failed");
@@ -335,6 +362,8 @@ async fn serve() -> anyhow::Result<()> {
     learning::spawn_curator(state.clone());
     autonomy::scheduler::start(state.clone());
     lifeos::capture::spawn_worker(state.clone());
+    whatsapp::start_all(&state).await;
+    whatsapp::phone::spawn_maintenance(state.clone());
 
     if let Some(sb) = sandboxes {
         tokio::spawn(async move {
@@ -376,6 +405,10 @@ async fn serve() -> anyhow::Result<()> {
 async fn start_sandbox_ext(db: &sqlx::PgPool, sandboxes: Option<&sandboxes::Sandboxes>) -> anyhow::Result<sandbox_cfg::SandboxExt> {
     rustls::crypto::ring::default_provider().install_default().ok();
     let settings = sandbox_cfg::SandboxSettings::from_env()?;
+    if std::env::var("HARNESS_WORKSPACE_BACKEND").as_deref()==Ok("openshell") {
+        anyhow::ensure!(settings.secrets_key_file.is_some() && settings.egress_listen.is_some(),
+            "OpenShell requires the secrets key and authenticated egress proxy");
+    }
     let sealer = match &settings.secrets_key_file {
         Some(p) => Some(Arc::new(secrets::Sealer::load_or_create(p)?)),
         None => None,

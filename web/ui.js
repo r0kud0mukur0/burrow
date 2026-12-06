@@ -209,8 +209,11 @@ export function openModal({ title, content, onClose, beforeClose, wide = false, 
   document.addEventListener('keydown', onKey, true);
   window.setTimeout(() => {
     if (closed || root.lastElementChild !== overlay) return;
-    const items = focusables();
-    (items[0] || closeButton).focus();
+    if (dialog.contains(document.activeElement) && document.activeElement !== dialog) return;
+    // Prefer the first field so people can type straight away.
+    const field = [...body.querySelectorAll('input:not([type="hidden"]), textarea, select')]
+      .find((el) => !el.disabled && !el.closest('[inert]') && el.offsetParent !== null);
+    (field || closeButton).focus();
   }, 0);
 
   return { close, body, dialog };
@@ -235,6 +238,53 @@ export function confirmDialog({ title = 'Are you sure?', message = '', content, 
     );
     const modal = openModal({ title, content: body, onClose: () => finish(false) });
   });
+}
+
+/** In-app replacement for window.prompt. Resolves the trimmed text, or null. */
+export function promptDialog({ title, label = '', value = '', confirmLabel = 'Save', maxLength = 200, placeholder = '' }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => { if (settled) return; settled = true; modal.close(); resolve(result); };
+    const input = h('input', { class: 'input', type: 'text', value, maxlength: String(maxLength), placeholder, 'aria-label': label || title, autocomplete: 'off' });
+    const form = h('form', { class: 'prompt-dialog' },
+      label ? h('label', { class: 'muted small', text: label }) : null,
+      input,
+      h('div', { class: 'modal-actions pair' },
+        h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => finish(null) }),
+        h('button', { class: 'btn primary', type: 'submit', text: confirmLabel }),
+      ));
+    form.addEventListener('submit', (event) => { event.preventDefault(); const text = input.value.trim(); if (text) finish(text); else input.focus(); });
+    const modal = openModal({ title, content: form, onClose: () => finish(null) });
+    window.setTimeout(() => { input.focus(); input.select(); }, 0);
+  });
+}
+
+const humanKey = (key) => String(key).replace(/[_-]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+
+/** One-line, human-readable text for a small JSON value ("Kind: item · Title: Plan"). */
+export function readableText(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'object') return String(value);
+  if (Array.isArray(value)) return value.map(readableText).filter(Boolean).join(', ');
+  return Object.entries(value).filter(([, v]) => v !== null && v !== undefined && v !== '')
+    .map(([k, v]) => `${humanKey(k)}: ${typeof v === 'object' ? readableText(v) : v}`).join(' · ');
+}
+
+/** A label/value list for a JSON object, instead of showing raw JSON to people. */
+export function readableValue(value, empty = 'Nothing recorded.') {
+  const entries = value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.entries(value).filter(([, v]) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))
+    : [];
+  if (!entries.length) return h('p', { class: 'muted small', text: Array.isArray(value) && value.length ? readableText(value) : empty });
+  return h('dl', { class: 'readable-value' }, ...entries.flatMap(([k, v]) => [
+    h('dt', { text: humanKey(k) }),
+    h('dd', { text: Array.isArray(v) ? v.map(readableText).join(', ') : typeof v === 'object' ? readableText(v) : String(v) }),
+  ]));
+}
+
+/** True when the server says a feature is switched off here (e.g. "…is not enabled…"). */
+export function featureOff(error) {
+  return /\bnot enabled\b|\bis off\b/i.test(error?.message || '');
 }
 
 export function confirmUnsaved(save) {
@@ -263,7 +313,13 @@ export function modelLabel(id) {
     'deepseek-deep': 'Deep',
     'deepseek-max': 'Max',
   };
-  return labels[id] || id || 'Model';
+  return labels[id] || modelNames.get(id) || id || 'Model';
+}
+
+// Friendly names from /v1/models, so message footers and presets show them too.
+const modelNames = new Map();
+export function rememberModelNames(models) {
+  for (const m of models || []) if (m?.id && m.name && !m.efforts?.length) modelNames.set(m.id, m.name);
 }
 
 export const FALLBACK_MODELS = [];
@@ -278,10 +334,11 @@ const ICONS = {
   automations: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 7v5l3 2',
   memory: 'M12 4.5c-3.6-3-8.6.6-6.6 4.4-3.7 2.6-1.4 8.4 3.1 7.4.6 4.3 6.4 4.3 7 0 4.5 1 6.8-4.8 3.1-7.4 2-3.8-3-7.4-6.6-4.4ZM12 4.5V20',
   integrations: 'M8 3v5M16 3v5M6 8h12v4a6 6 0 0 1-12 0V8ZM12 18v3',
-  settings: 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8',
+  settings: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2ZM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
   bell: 'M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15L6 16ZM10 20.5a2 2 0 0 0 4 0',
   library: 'M4 4h4v16H4zM10 4h4v16h-4zM16.2 4.6l3.8-.9 3 15.6-3.8.8z',
   plus: 'M12 5v14M5 12h14',
+  regenerate: 'M20 7v5h-5M20 12a8 8 0 1 0-2.3 5.7',
   compose: 'M4 20h4L19 9l-4-4L4 16v4ZM13.5 6.5l4 4',
   filter: 'M4 6h16M7 12h10M10 18h4',
   back: 'M15 5l-7 7 7 7',
@@ -327,6 +384,9 @@ const ICONS = {
   select: 'M4 6.5l2 2 3.5-3.5M4 15.5l2 2 3.5-3.5M13 7h7M13 16h7',
   pin: 'M9 4h6l-1 5 3 3H7l3-3-1-5ZM12 12v8',
   paperclip: 'M20 11.5l-8 8a5 5 0 0 1-7-7l8.5-8.5a3.5 3.5 0 0 1 5 5L10 17.5a2 2 0 0 1-3-3l7.5-7.5',
+  feedback: 'M4 5h16v11H9l-5 4V5ZM12 8v3.5M12 13.5h.01',
+  target: 'M12 3v3M12 18v3M3 12h3M18 12h3M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10ZM12 12h.01',
+  image: 'M4 5h16v14H4V5ZM4 16l5-5 4 4 2-2 5 5M15 9h.01',
 };
 
 export function icon(name, size = 20) {
@@ -468,17 +528,168 @@ export function popoverMenu(anchor, items, { label = 'Menu', align = 'end' } = {
     else if (event.key === 'ArrowDown') { event.preventDefault(); buttons[(index + 1) % buttons.length]?.focus(); }
     else if (event.key === 'ArrowUp') { event.preventDefault(); buttons[(index - 1 + buttons.length) % buttons.length]?.focus(); }
   };
+  // Phones fire resize when the address bar hides or the keyboard opens;
+  // only a width change can misplace the menu.
+  const startWidth = window.innerWidth;
+  const onResize = () => { if (window.innerWidth !== startWidth) close(); };
   function close() {
     menu.remove(); anchor.setAttribute('aria-expanded', 'false');
     document.removeEventListener('mousedown', onDoc, true); menu.removeEventListener('keydown', onKey);
-    window.removeEventListener('resize', close); window.removeEventListener('hashchange', close);
+    window.removeEventListener('resize', onResize); window.removeEventListener('hashchange', close);
     if (openPopover?.menu === menu) openPopover = null;
   }
   document.addEventListener('mousedown', onDoc, true);
   menu.addEventListener('keydown', onKey);
-  window.addEventListener('resize', close);
+  window.addEventListener('resize', onResize);
   window.addEventListener('hashchange', close);
   menu.querySelector('button:not(:disabled)')?.focus();
+  openPopover = { anchor, menu, close };
+  return openPopover;
+}
+
+/**
+ * Picker rows from /v1/models entries: one row per effort family (the
+ * current variant, else the first listed), filtered by every search term and
+ * grouped by `group` in first-seen order. Returns [{ group, items: [{ id, name, detail, selected }] }].
+ */
+export function modelRows(models, query = '', current = '') {
+  const terms = String(query).toLowerCase().split(/\s+/).filter(Boolean);
+  const byId = new Map((models || []).map(m => [m.id, m]));
+  const effortName = id => byId.get(id)?.effort || modelLabel(id);
+  const rows = new Map();
+  for (const m of models || []) {
+    if (!m?.id) continue;
+    const family = m.efforts?.length > 1 ? m.efforts : null;
+    const key = family ? `efforts:${family.join(',')}` : `id:${m.id}`;
+    const seen = rows.get(key);
+    if (seen && !(family && m.id === current)) continue;
+    rows.set(key, { m, family });
+  }
+  const groups = new Map();
+  for (const { m, family } of rows.values()) {
+    const name = m.name || modelLabel(m.id);
+    const detail = family ? family.map(effortName).join(' · ') : (name !== m.id ? m.id : '');
+    const haystack = [name, m.id, m.group, m.provider, ...(family || [])].filter(Boolean).join(' ').toLowerCase();
+    if (!terms.every(t => haystack.includes(t))) continue;
+    const group = m.group || 'Other';
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push({ id: m.id, name, detail, selected: family ? family.includes(current) : m.id === current });
+  }
+  return [...groups].map(([group, items]) => ({ group, items }));
+}
+
+const MODEL_ROWS_SHOWN = 300;
+
+/**
+ * The composer's model picker: a searchable, grouped list anchored to
+ * `anchor`, with a "More models…" row that swaps in `loadAll()`'s list.
+ * Same conventions as popoverMenu: Esc/Tab close, arrows move, an outside
+ * click closes, and only a width change (not the phone keyboard) closes it.
+ */
+export function modelPicker(anchor, { models, current = '', loadAll = null, onPick, label = 'Choose a model', note = '' }) {
+  if (openPopover?.anchor === anchor) { openPopover.close(); return null; }
+  openPopover?.close();
+  let list = models || [];
+  let showingAll = false;
+  let loading = false;
+  const search = h('input', { class: 'model-picker-search', type: 'search', placeholder: 'Search models', 'aria-label': 'Search models', autocomplete: 'off', spellcheck: 'false', enterkeyhint: 'go' });
+  const listEl = h('div', { class: 'model-picker-list', role: 'listbox', 'aria-label': label });
+  const moreLabel = h('span', { text: 'More models…' });
+  const more = h('button', { type: 'button', class: 'model-picker-more', onclick: () => showAll() }, icon('search', 18), moreLabel);
+  const menu = h('div', { class: 'popover-menu model-picker-pop', role: 'dialog', 'aria-label': label },
+    h('div', { class: 'model-picker-head' }, search), note ? h('div', { class: 'model-picker-note', role: 'status', text: note }) : null, listEl, more);
+
+  function render() {
+    const groups = modelRows(list, search.value, current);
+    const nodes = [];
+    let shown = 0, total = 0;
+    for (const { group, items } of groups) {
+      total += items.length;
+      if (shown >= MODEL_ROWS_SHOWN) continue;
+      nodes.push(h('div', { class: 'popover-heading', role: 'presentation', text: group }));
+      for (const item of items.slice(0, MODEL_ROWS_SHOWN - shown)) {
+        shown++;
+        nodes.push(h('button', { type: 'button', role: 'option', class: `model-option${item.selected ? ' selected' : ''}`, 'aria-selected': item.selected ? 'true' : 'false', title: item.id, dataset: { id: item.id }, onclick: () => pick(item.id) },
+          h('span', { class: 'model-option-text' }, h('span', { class: 'model-option-name', text: item.name }), item.detail ? h('span', { class: 'model-option-detail', text: item.detail }) : null),
+          item.selected ? icon('check', 18) : null));
+      }
+    }
+    if (!total) nodes.push(h('div', { class: 'model-picker-note', text: showingAll || !loadAll ? 'No models match.' : 'No offered models match. Try More models…' }));
+    else if (shown < total) nodes.push(h('div', { class: 'model-picker-note', text: `Showing ${shown} of ${total}. Keep typing to narrow the list.` }));
+    listEl.replaceChildren(...nodes);
+    more.hidden = showingAll || !loadAll;
+  }
+
+  async function showAll() {
+    if (loading || !loadAll) return;
+    loading = true; more.disabled = true; moreLabel.textContent = 'Loading models…';
+    try {
+      const all = await loadAll();
+      if (!menu.isConnected) return;
+      const ids = new Set(all.map(m => m.id));
+      list = [...all, ...list.filter(m => !ids.has(m.id))];
+      showingAll = true;
+      render();
+      search.focus();
+    } catch (error) {
+      toast(error?.message || "Couldn't load more models");
+      moreLabel.textContent = 'More models…';
+    } finally { loading = false; more.disabled = false; }
+  }
+
+  function pick(id) { close(); anchor.focus(); onPick?.(id); }
+
+  // Open above the anchor when there is more room there (the composer sits
+  // at the bottom), pinned by its bottom edge so filtering keeps it attached.
+  function place() {
+    const a = anchor.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const below = vh - a.bottom - 14, above = a.top - 14;
+    const up = above > below;
+    menu.style.maxHeight = `${Math.max(160, Math.min(480, up ? above : below))}px`;
+    const width = menu.getBoundingClientRect().width;
+    menu.style.left = `${Math.max(8, Math.min(a.right - width, window.innerWidth - width - 8))}px`;
+    if (up) { menu.style.top = 'auto'; menu.style.bottom = `${vh - a.top + 6}px`; }
+    else { menu.style.bottom = 'auto'; menu.style.top = `${a.bottom + 6}px`; }
+  }
+
+  const options = () => [...listEl.querySelectorAll('button:not(:disabled)'), ...(more.hidden || more.disabled ? [] : [more])];
+  const onKey = event => {
+    const items = options();
+    const index = items.indexOf(document.activeElement);
+    const inSearch = document.activeElement === search;
+    if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); close(); anchor.focus(); }
+    else if (event.key === 'ArrowDown') { event.preventDefault(); items[inSearch ? 0 : (index + 1) % items.length]?.focus(); }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); if (inSearch || index <= 0) (inSearch ? items[items.length - 1] : search)?.focus(); else items[index - 1]?.focus(); }
+    else if (!inSearch && (event.key === 'Home' || event.key === 'End')) { event.preventDefault(); items[event.key === 'Home' ? 0 : items.length - 1]?.focus(); }
+    else if (inSearch && event.key === 'Enter') { event.preventDefault(); const first = listEl.querySelector('button.model-option'); if (first) pick(first.dataset.id); }
+    else if (!inSearch && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) search.focus();
+  };
+  const onDoc = event => { if (!menu.contains(event.target) && !anchor.contains(event.target)) close(); };
+  // Phones fire resize when the address bar hides or the keyboard opens;
+  // only a width change closes it, a height change just re-places it.
+  const startWidth = window.innerWidth;
+  const onResize = () => { if (window.innerWidth !== startWidth) close(); else place(); };
+  function close() {
+    menu.remove(); anchor.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('mousedown', onDoc, true); menu.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', onResize); window.removeEventListener('hashchange', close);
+    if (openPopover?.menu === menu) openPopover = null;
+  }
+  search.addEventListener('input', () => { render(); listEl.scrollTop = 0; });
+  render();
+  document.body.append(menu);
+  place();
+  anchor.setAttribute('aria-expanded', 'true');
+  document.addEventListener('mousedown', onDoc, true);
+  menu.addEventListener('keydown', onKey);
+  window.addEventListener('resize', onResize);
+  window.addEventListener('hashchange', close);
+  const selected = listEl.querySelector('.model-option.selected');
+  selected?.scrollIntoView?.({ block: 'nearest' });
+  // A touch screen would pop the keyboard over the list; focus the choice instead.
+  if (window.matchMedia?.('(pointer: fine)').matches) search.focus();
+  else (selected || listEl.querySelector('button') || search).focus();
   openPopover = { anchor, menu, close };
   return openPopover;
 }

@@ -11,7 +11,9 @@ mod activity;
 mod advisor;
 mod artifacts;
 mod chats;
+mod cloud;
 mod client;
+mod feedback;
 mod files;
 mod help;
 mod integrations;
@@ -32,6 +34,8 @@ mod ship;
 mod workspace;
 mod projects;
 mod context;
+mod imports;
+mod whatsapp;
 
 use std::io::{IsTerminal, Write};
 
@@ -124,6 +128,9 @@ enum Cmd {
     /// Models you can chat with, and your default model.
     #[command(subcommand)]
     Model(chats::ModelCmd),
+    /// Roles: named helpers (a model chain plus instructions) you call as @name.
+    #[command(subcommand, alias = "role", long_about = "Roles: named helpers you call as @name.\n\nEach role has 1-4 models (the first answers, the rest are backups), an optional one-line description, optional instructions, and a mode: consult (advice) or work (edits the current project).\nUse one in a message (\"@advisor what do you think of this plan?\") or in your custom instructions (\"Before any money advice, ask the advisor role\").\nThe advisor role is also the Review button's list.")]
+    Roles(cloud::RolesCmd),
     /// Coding agent whose tools run here, in DIR; watch, steer and approve from the Burrow app.
     Agent {
         /// Folder the agent works in (default: the current folder)
@@ -134,10 +141,10 @@ enum Cmd {
         /// Continue the last agent session in this folder
         #[arg(short = 'c', long = "continue")]
         cont: bool,
-        /// Run everything without asking (no approvals)
+        /// Set account Auto mode (administrator enforcement still applies)
         #[arg(long, conflicts_with = "mode")]
         yolo: bool,
-        /// Approval policy: ask (default: edits and commands ask), edits (edits run), yolo
+        /// Set account approval mode: manual or auto; omit to keep your saved preference
         #[arg(long)]
         mode: Option<String>,
         #[arg(short, long)]
@@ -202,9 +209,15 @@ enum Cmd {
     /// Acceptance criteria for goals, with evidence.
     #[command(subcommand)]
     Criteria(lifeos::Criteria),
-    /// Rate or correct a reply so the assistant learns from it.
+    /// Send app feedback to the admins, or rate and correct replies so the assistant learns.
     #[command(subcommand)]
-    Feedback(lifeos::Feedback),
+    Feedback(feedback::FeedbackCmd),
+    /// WhatsApp: link a number (as a linked device), get notifications there and chat from your phone.
+    #[command(subcommand, name = "whatsapp")]
+    Whatsapp(whatsapp::WhatsappCmd),
+
+    /// Share to Burrow: import a skill, MCP server or connector from a post link.
+    Import(imports::Import),
 
     // ---------- Integrations ----------
     /// Connectors: other apps and services the assistant can use.
@@ -213,9 +226,15 @@ enum Cmd {
     /// Tool actions waiting for your approval.
     #[command(subcommand)]
     Approval(integrations::ApprovalCmd),
+    /// Cloud APIs (OpenRouter, OpenAI, …) with your own key; kept models show up as api:<slug>/<model>.
+    #[command(subcommand, alias = "apis")]
+    Api(cloud::ApiCmd),
     /// Secrets such as API keys, sent only to the hosts you choose.
     #[command(subcommand)]
     Secret(integrations::SecretCmd),
+    /// Reusable SSH keys, passwords, website logins and API keys with project grants.
+    #[command(subcommand)]
+    Credential(integrations::CredentialCmd),
     /// Your sandbox: network rules and the request log.
     #[command(subcommand)]
     Sandbox(integrations::SandboxCmd),
@@ -412,12 +431,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Chat { action: Some(action), .. } => chats::run(&mut cfg, action).await,
         Cmd::Chat { action: None, send } => chats::send_cmd(&mut cfg, send).await,
         Cmd::Model(m) => chats::model(&mut cfg, m).await,
+        Cmd::Roles(command) => cloud::roles(&signed_in(&cfg)?, command).await,
+        Cmd::Api(command) => cloud::api(&signed_in(&cfg)?, command).await,
         Cmd::Agent { dir, message, cont, yolo, mode, model, shell } => {
             let mode = if yolo { Some("yolo".to_string()) } else { mode };
             agent::run(&mut cfg, agent::AgentArgs { dir, mode, cont, model, shell, message }).await
         }
         Cmd::Project(p) => nouns::project(&signed_in(&cfg)?, p).await,
         Cmd::Artifact(command) => artifacts::run(&signed_in(&cfg)?, command, json_out).await,
+        Cmd::Import(command) => imports::run(&signed_in(&cfg)?, command, json_out).await,
         Cmd::Knowledge(command) => files::run_knowledge(&signed_in(&cfg)?, command, json_out).await,
         Cmd::File(command) => files::run_file(&signed_in(&cfg)?, command, json_out).await,
         Cmd::Prompt(command) => library::run(&signed_in(&cfg)?, library::Command::Prompt(command), json_out).await,
@@ -432,10 +454,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Note(command) => lifeos::run(&signed_in(&cfg)?, lifeos::Command::Capture(command), json_out).await,
         Cmd::Plan(command) => lifeos::run(&signed_in(&cfg)?, lifeos::Command::Plan(command), json_out).await,
         Cmd::Criteria(command) => lifeos::run(&signed_in(&cfg)?, lifeos::Command::Criteria(command), json_out).await,
-        Cmd::Feedback(command) => lifeos::run(&signed_in(&cfg)?, lifeos::Command::Feedback(command), json_out).await,
+        Cmd::Feedback(command) => feedback::run(&signed_in(&cfg)?, command, json_out).await,
+        Cmd::Whatsapp(command) => whatsapp::run(&signed_in(&cfg)?, command).await,
         Cmd::Connector(command) => integrations::connector(&signed_in(&cfg)?, command).await,
         Cmd::Approval(command) => integrations::approval(&signed_in(&cfg)?, command).await,
         Cmd::Secret(command) => integrations::secret(&signed_in(&cfg)?, command).await,
+        Cmd::Credential(command) => integrations::credential(&signed_in(&cfg)?, command).await,
         Cmd::Sandbox(command) => integrations::sandbox(&signed_in(&cfg)?, command).await,
         Cmd::Provider(command) => context::provider(&signed_in(&cfg)?, command, json_out).await,
         Cmd::Ship(command) => ship::run(&signed_in(&cfg)?, command, json_out).await,
@@ -728,4 +752,17 @@ async fn register(cfg: &mut Config, invite: String, server: Option<String>) -> a
 /// timestamp, so chats made in the same minute would share it).
 fn short(id: &str) -> &str {
     &id[id.len().saturating_sub(8)..]
+}
+
+#[cfg(test)]
+mod approval_policy_cli_tests {
+    use super::*;
+    #[test]
+    fn approval_policy_arguments_are_explicit_and_scriptable() {
+        assert!(Cli::try_parse_from(["burrow","approval","mode","auto","--json"]).is_ok());
+        assert!(Cli::try_parse_from(["burrow","approval","mode","unsafe"]).is_err());
+        assert!(Cli::try_parse_from(["burrow","approval","policy","--enforcement","manual","--command","pwd","--command","whoami"]).is_ok());
+        assert!(Cli::try_parse_from(["burrow","approval","policy","--clear-commands","--command","pwd"]).is_err());
+        assert!(Cli::try_parse_from(["burrow","approval","policy","--enforcement","unknown"]).is_err());
+    }
 }

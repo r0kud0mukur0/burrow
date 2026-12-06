@@ -261,6 +261,35 @@ async fn hybrid_search_and_augment_with_citations() {
 }
 
 #[tokio::test]
+async fn document_tools_cannot_escape_chat_and_project_scope() {
+    let Some((_guard, pool, rag)) = setup().await else { return };
+    let owner = user(&pool, "scoped-docs").await;
+    let project_kb = create_kb(&pool, owner, "Current project").await;
+    let other_kb = create_kb(&pool, owner, "Other project").await;
+    let current = upload_ready(&rag, owner, "current.txt", "Scope marker current project", Some(project_kb)).await;
+    let other = upload_ready(&rag, owner, "other.txt", "Scope marker unrelated project", Some(other_kb)).await;
+    let attached = upload_ready(&rag, owner, "attached.txt", "Scope marker chat attachment", None).await;
+    let scope = Scope::new(vec![attached], vec![project_kb]);
+    let (text, sources) = rag.run_tool(owner, &scope, "kb_search", &json!({"query":"Scope marker"})).await.unwrap();
+    assert!(text.contains("current.txt") && text.contains("attached.txt"));
+    assert!(!text.contains("other.txt"));
+    assert!(sources.iter().all(|s| s["file_id"] != json!(other)));
+    assert!(rag.run_tool(owner, &scope, "kb_search", &json!({"query":"Scope marker","knowledge_id":other_kb})).await.is_err());
+    let (text, _) = rag.run_tool(owner, &scope, "kb_search", &json!({"query":"Scope marker","knowledge_id":project_kb})).await.unwrap();
+    assert!(text.contains("current.txt") && !text.contains("attached.txt"));
+    for file in [current, attached] {
+        assert!(rag.run_tool(owner, &scope, "read_document", &json!({"file_id":file})).await.is_ok());
+    }
+    assert!(rag.run_tool(owner, &scope, "read_document", &json!({"file_id":other})).await.is_err());
+    let empty = Scope::default();
+    let (text, sources) = rag.run_tool(owner, &empty, "kb_search", &json!({"query":"Scope marker"})).await.unwrap();
+    assert_eq!(text, "No documents are available to search.");
+    assert!(sources.is_empty());
+    assert!(rag.run_tool(owner, &empty, "read_document", &json!({"file_id":current})).await.is_err());
+    for file in [current, other, attached] { assert!(rag.delete_file(owner, file).await.unwrap()); }
+}
+
+#[tokio::test]
 async fn shared_upload_boundary_rejects_size_and_canonicalizes_rasters() {
     let Some((_guard, pool, rag)) = setup().await else { return };
     let owner = user(&pool, "upload-boundary").await;

@@ -1,11 +1,13 @@
 import { request } from './api.js';
 import { h, toast, debounce, openModal, confirmDialog, sortConversations, icon } from './ui.js';
 import { moveToFolderDialog, tagsDialog, shareDialog } from './chatmeta.js';
+import { chatRunBadge, subscribeRunStatus, updateRunBadges } from './chat-run-status.js';
 
 export class Sidebar {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
     this.listEl = document.getElementById('conversation-list');
+    subscribeRunStatus(() => updateRunBadges(this.listEl));
     this.searchEl = document.getElementById('search');
     this.emptyEl = document.getElementById('sidebar-empty');
     this.loadingEl = document.getElementById('sidebar-loading');
@@ -19,6 +21,7 @@ export class Sidebar {
     this.filter = {};
     this.projects = [];
     this.expandedProjects = new Set();
+    this.collapsedSections = new Set();
     this.projectDisplay = {sort:'title'};
     try { Object.assign(this.projectDisplay, JSON.parse(localStorage.getItem('harness.project-display') || '{}')); } catch {}
     this.display = { group:'sections', sort:'updated', show:'active', density:'comfortable' };
@@ -172,6 +175,15 @@ export class Sidebar {
   }
 
   render() {
+    // Stream events (titles, conversation updates) re-render the list. Keep an
+    // open row menu and keyboard focus where they were instead of dropping them.
+    const active = document.activeElement;
+    const keepFocus = active && this.listEl.contains(active) && active !== this.listEl ? {
+      id: active.closest('[data-conversation-id]')?.dataset.conversationId,
+      cls: [...active.classList][0],
+      menuIndex: this.menu?.contains(active) ? [...this.menu.querySelectorAll('[role="menuitem"]')].indexOf(active) : -1,
+    } : null;
+    const reopen = this.menu?.conversationId;
     this.closeMenu();
     this.listEl.replaceChildren();
     this.listEl.classList.toggle('compact-chats',this.display.density==='compact');
@@ -181,10 +193,12 @@ export class Sidebar {
     else if(this.display.sort==='created') rows.sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')));
     else rows.sort((a,b)=>String(b.updated_at||'').localeCompare(String(a.updated_at||'')));
     const heading=(label,scope)=>h('summary',{},h('span',{class:'section-heading'},h('span',{text:label}),scope?h('button',{class:'icon-btn small',type:'button','aria-label':`${label} display options`,title:`${label} display options`,onclick:e=>{e.preventDefault();e.stopPropagation();this.displayOptions(scope);}},icon('filter',16)):null));
-    const section=(label,items,scope)=>{const node=h('details',{class:'chat-section',open:true},heading(label,scope),...items.map(c=>this.item(c)));this.listEl.append(node);return node;};
+    // Remember sections the user collapsed; a re-render must not reopen them.
+    const remember=(node,label)=>node.addEventListener('toggle',()=>{if(node.open)this.collapsedSections.delete(label);else this.collapsedSections.add(label);});
+    const section=(label,items,scope)=>{const node=h('details',{class:'chat-section',open:!this.collapsedSections.has(label)},heading(label,scope),...items.map(c=>this.item(c)));remember(node,label);this.listEl.append(node);return node;};
     const pinned=rows.filter(c=>c.pinned);
     if(pinned.length)section('Pinned',pinned);
-    const projectSection=h('details',{class:'chat-section',open:true},heading('Projects','projects'));
+    const projectSection=h('details',{class:'chat-section',open:!this.collapsedSections.has('Projects')},heading('Projects','projects'));remember(projectSection,'Projects');
     const projects=[...this.projects].sort((a,b)=>this.projectDisplay.sort==='title'?a.name.localeCompare(b.name):String(b.updated_at||b.created_at).localeCompare(String(a.updated_at||a.created_at)));
     for(const project of projects) {
       const add=h('button',{class:'icon-btn small project-add',type:'button','aria-label':`New chat in ${project.name}`,title:`New chat in ${project.name}`,onclick:e=>{e.preventDefault();e.stopPropagation();this.callbacks.onNewProjectChat?.(project.id);}},icon('plus',16));
@@ -208,6 +222,19 @@ export class Sidebar {
     this.emptyEl.hidden = !empty || this.loading;
     this.emptyEl.textContent = this.query ? 'No chats match your search.' : this.display.show === 'archived' ? 'No archived chats.' : 'No chats yet. Start one with New chat.';
     this.syncBulk();
+    const row = id => (id ? [...this.listEl.querySelectorAll('[data-conversation-id]')].find(node => node.dataset.conversationId === id) : null);
+    if (reopen) {
+      const anchor = row(reopen)?.querySelector('.conv-menu-btn');
+      const conversation = this.conversations.find(c => c.id === reopen);
+      if (anchor && conversation && anchor.offsetParent !== null) this.openMenu(anchor, conversation);
+    }
+    if (keepFocus) {
+      if (keepFocus.menuIndex >= 0) this.menu?.querySelectorAll('[role="menuitem"]')[keepFocus.menuIndex]?.focus();
+      else if (keepFocus.cls) row(keepFocus.id)?.querySelector(`.${CSS.escape(keepFocus.cls)}`)?.focus({ preventScroll: true });
+    } else if (this.menu && active?.isConnected && active !== document.body) {
+      // openMenu focuses its first item; focus was elsewhere, so leave it there.
+      active.focus({ preventScroll: true });
+    }
   }
 
   displayOptions(scope = 'recents') {
@@ -217,7 +244,7 @@ export class Sidebar {
       openModal({title:'Projects display',content:h('label',{class:'field'},h('span',{text:'Sort projects'}),select)});return;
     }
     const field=(title,key,options)=>{
-      const select=h('select',{},options.map(([value,label])=>h('option',{value,text:label})));select.value=this.display[key];
+      const select=h('select',{},options.map(([value,label])=>h('option',{value,text:label})));select.value=this.display[key]??options[0][0];if(select.selectedIndex<0)select.value=options[0][0];
       select.addEventListener('change',()=>{this.display[key]=select.value;save();if(key==='show'||key==='project')this.load(true);else this.render();});
       return h('label',{class:'field'},h('span',{text:title}),select);
     };
@@ -227,7 +254,7 @@ export class Sidebar {
       field('Sort by','sort',[['updated','Last updated'],['created','Date created'],['title','Title']]),
       field('Show','show',[['active','All chats'],['running','Active chats (replying now)'],['pinned','Pinned chats'],['archived','Archived chats']]),
       field('Project','project',[['','All projects'],['none','Personal chats'],...this.projects.filter(p=>!p.archived).map(p=>[p.id,p.name])]),
-      h('button',{class:'btn',type:'button',text:'Folders & tags',onclick:()=>{const bar=document.getElementById('folder-bar');bar.classList.toggle('show-filters');modal.close();}}),
+      h('div',{class:'field'},h('span',{text:'Folders & tags'}),h('button',{class:'btn',type:'button',text:document.getElementById('folder-bar')?.classList.contains('show-filters')?'Hide folder and tag filters':'Show folder and tag filters',onclick:()=>{const bar=document.getElementById('folder-bar');bar.classList.toggle('show-filters');modal.close();}})),
       field('Display','density',[['comfortable','Comfortable'],['compact','Compact']]),
       h('p',{class:'muted small',text:'Sorting applies to loaded chats. Load more to include older conversations.'}),
       h('button',{class:'btn',type:'button',text:'Reset to defaults',onclick:()=>{this.display={group:'sections',sort:'updated',show:'active',density:'comfortable'};save();this.load(true);modal.close();}}))});
@@ -235,18 +262,19 @@ export class Sidebar {
 
   item(conversation) {
     const active = conversation.id === this.activeId;
-    const item = h('div', { class: `conversation-item ${active ? 'active' : ''}` });
+    const item = h('div', { class: `conversation-item ${active ? 'active' : ''}`, dataset: { conversationId: conversation.id } });
     if (this.selecting) {
       const box = h('input', { type: 'checkbox', class: 'conv-check', 'aria-label': `Select ${conversation.title || 'New chat'}` });
       box.checked = this.selected.has(conversation.id);
       box.addEventListener('change', () => { if (box.checked) this.selected.add(conversation.id); else this.selected.delete(conversation.id); item.classList.toggle('selected', box.checked); this.syncBulk(); });
       item.classList.toggle('selected', box.checked);
-      const label = h('label', { class: 'conv-open conv-select' }, box, h('span', { class: 'conv-title', text: conversation.title || 'New chat' }));
+      const label = h('label', { class: 'conv-open conv-select' }, box, h('span', { class: 'conv-title', text: conversation.title || 'New chat' }), chatRunBadge(conversation.id));
       item.append(label);
       return item;
     }
     const open = h('button', { class: 'conv-open', type: 'button', title: conversation.title || 'New chat', 'aria-current': active ? 'page' : undefined },
       h('span', { class: 'conv-title', text: conversation.title || 'New chat' }),
+      chatRunBadge(conversation.id),
       conversation.pinned ? h('span', { class: 'conv-pin', title: 'Pinned' }, h('span', { class: 'sr-only', text: 'Pinned' }), icon('pin', 14)) : null,
     );
     open.addEventListener('click', () => {
@@ -304,9 +332,11 @@ export class Sidebar {
     add('Archive', () => this.archive(conversation));
     add('Delete', () => this.delete(conversation), true);
     menu.anchor = anchor;
+    menu.conversationId = conversation.id;
     anchor.setAttribute('aria-expanded', 'true');
     anchor.parentElement.append(menu);
     this.menu = menu;
+    this.placeMenu(menu, anchor);
     menu.addEventListener('keydown', (event) => {
       const items = [...menu.querySelectorAll('[role="menuitem"]')];
       const index = items.indexOf(document.activeElement);
@@ -327,6 +357,21 @@ export class Sidebar {
       }
     });
     menu.querySelector('button')?.focus();
+  }
+
+  // Keep the menu above the phone tab bar: open upward when it doesn't fit below.
+  placeMenu(menu, anchor) {
+    const rail = document.querySelector('.app-rail');
+    const railTop = rail && rail.offsetParent !== null && getComputedStyle(rail).position === 'fixed' ? rail.getBoundingClientRect().top : Infinity;
+    const bottom = Math.min(window.innerHeight, railTop) - 8;
+    const a = anchor.getBoundingClientRect();
+    const height = menu.getBoundingClientRect().height;
+    const below = bottom - a.bottom;
+    const above = a.top - 8;
+    if (height <= below) return;
+    if (height <= above || above > below) menu.classList.add('flip-up');
+    const room = Math.max(above, below);
+    if (height > room) { menu.style.maxHeight = `${Math.max(120, room)}px`; menu.style.overflowY = 'auto'; }
   }
 
   closeMenu(restoreFocus = false) {

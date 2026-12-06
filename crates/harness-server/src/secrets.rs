@@ -25,6 +25,7 @@ use crate::db::Tx;
 
 pub struct Sealer {
     cipher: XChaCha20Poly1305,
+    proxy_key: [u8; 32],
 }
 
 impl Sealer {
@@ -44,7 +45,24 @@ impl Sealer {
         if key.len() != 32 {
             bail!("secrets key {} must be exactly 32 bytes", path.display());
         }
-        Ok(Self { cipher: XChaCha20Poly1305::new_from_slice(&key).expect("32-byte key") })
+        Ok(Self { cipher: XChaCha20Poly1305::new_from_slice(&key).expect("32-byte key"), proxy_key: key.try_into().expect("32-byte key") })
+    }
+
+    pub fn proxy_token(&self, owner: Uuid) -> String {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.proxy_key).expect("HMAC key");
+        mac.update(b"burrow.openshell.egress.v1:");
+        mac.update(owner.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    pub fn verify_proxy_token(&self, owner: Uuid, token: &str) -> bool {
+        use hmac::{Hmac, Mac};
+        let Ok(bytes) = hex::decode(token) else { return false };
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.proxy_key).expect("HMAC key");
+        mac.update(b"burrow.openshell.egress.v1:");
+        mac.update(owner.as_bytes());
+        mac.verify_slice(&bytes).is_ok()
     }
 
     fn aad(owner: Uuid, name: &str) -> Vec<u8> {
@@ -54,24 +72,31 @@ impl Sealer {
     }
 
     pub fn seal(&self, owner: Uuid, name: &str, value: &str) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+        self.seal_bytes(owner, name, value.as_bytes())
+    }
+
+    /// Seal binary data (e.g. a WhatsApp device session) under the same key and binding.
+    pub fn seal_bytes(&self, owner: Uuid, name: &str, value: &[u8]) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
         let mut nonce = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut nonce);
         let ct = self
             .cipher
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: value.as_bytes(), aad: &Self::aad(owner, name) })
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: value, aad: &Self::aad(owner, name) })
             .map_err(|_| anyhow::anyhow!("sealing failed"))?;
         Ok((nonce.to_vec(), ct))
     }
 
     pub fn open(&self, owner: Uuid, name: &str, nonce: &[u8], ct: &[u8]) -> anyhow::Result<String> {
+        String::from_utf8(self.open_bytes(owner, name, nonce, ct)?).context("secret is not UTF-8")
+    }
+
+    pub fn open_bytes(&self, owner: Uuid, name: &str, nonce: &[u8], ct: &[u8]) -> anyhow::Result<Vec<u8>> {
         if nonce.len() != 24 {
             bail!("bad nonce");
         }
-        let pt = self
-            .cipher
+        self.cipher
             .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &Self::aad(owner, name) })
-            .map_err(|_| anyhow::anyhow!("secret {name:?} could not be unsealed (wrong key?)"))?;
-        String::from_utf8(pt).context("secret is not UTF-8")
+            .map_err(|_| anyhow::anyhow!("secret {name:?} could not be unsealed (wrong key?)"))
     }
 }
 
@@ -163,6 +188,11 @@ mod tests {
         // Reloading the same key file opens old values.
         let s2 = Sealer::load_or_create(&dir.join("key")).unwrap();
         assert_eq!(s2.open(a, "gh", &n, &ct).unwrap(), "tok");
+        let token=s.proxy_token(a);
+        assert!(s2.verify_proxy_token(a,&token));
+        assert!(!s2.verify_proxy_token(b,&token));
+        assert!(!s2.verify_proxy_token(a,"not-a-token"));
+        assert!(!s2.verify_proxy_token(a,&"00".repeat(32)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

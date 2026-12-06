@@ -164,6 +164,7 @@ async fn launch_owned(state: &AppState, s: Schedule, trigger: &str) -> anyhow::R
                         conversation_id: None,
                         run_id: None,
                         schedule_id: Some(s.id),
+                        import_id: None,
                     },
                     true,
                 )
@@ -223,6 +224,7 @@ async fn launch_owned(state: &AppState, s: Schedule, trigger: &str) -> anyhow::R
             remote: None, project: None,
             rag_scope: state.rag.as_ref().map(|_| Default::default()),
             autonomy: RunCtx {
+                read_only: false,
                 kind: RunKind::Job,
                 background: Some(Priority::Scheduled),
                 budget,
@@ -293,6 +295,7 @@ async fn after_run(state: &AppState, s: &Schedule, srun: Uuid, run_id: Uuid, con
                 conversation_id: Some(conv),
                 run_id: Some(run_id),
                 schedule_id: Some(s.id),
+                import_id: None,
             },
             s.notify,
         )
@@ -309,6 +312,7 @@ async fn after_run(state: &AppState, s: &Schedule, srun: Uuid, run_id: Uuid, con
                 conversation_id: Some(conv),
                 run_id: None,
                 schedule_id: Some(s.id),
+                import_id: None,
             },
             true,
         )

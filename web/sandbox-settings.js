@@ -1,6 +1,8 @@
 // Settings sections for sandbox egress, secrets and MCP servers.
 import { request } from './api.js';
-import { h, toast, confirmDialog, formatDate } from './ui.js';
+import { credentialsSection } from './credentials.js';
+import { openIntegrationScope } from './integration-scopes.js';
+import { h, toast, confirmDialog, promptDialog, formatDate, openModal } from './ui.js';
 
 export async function sandboxSections(user) {
   const isAdmin = user?.role === 'admin';
@@ -211,7 +213,11 @@ function humanBytes(value) {
 }
 
 function secretsSection() {
-  const node = section('Secrets for sandbox tools');
+  const wrapper=h('div',{},credentialsSection());
+  const legacy=h('details',{},h('summary',{text:'Account-wide proxy & connector secrets'}));
+  wrapper.append(legacy);
+  const node = section('Account-wide proxy secrets');
+  legacy.append(node);
   node.append(h('p', { class: 'muted small', text: 'Secrets are never copied into the sandbox. Write {{secret:NAME}} in a request header; the Burrow proxy fills it in only for the hosts you list, and only for http:// URLs sent through the proxy (it upgrades them to HTTPS).' }));
   const content = h('div', {}, loading());
   node.append(content);
@@ -232,7 +238,7 @@ function secretsSection() {
   }
   node.append(secretsForm(load));
   load();
-  return node;
+  return wrapper;
 }
 function secretRow(secret, reload) {
   const remove = h('button', { class: 'btn', type: 'button', text: 'Delete' });
@@ -299,11 +305,10 @@ function mcpSection(isAdmin) {
       ]);
       const servers = Array.isArray(result?.servers) ? result.servers : [];
       const signin = !!result?.signin_available;
-      const names = new Set(servers.map((s) => s.name));
-      const addable = (catalog?.data || []).filter((e) => !names.has(e.id));
+      const entries = new Map((catalog?.data || []).map((e) => [e.id, e]));
       content.replaceChildren(
-        ...(servers.length ? servers.map((server) => serverRow(server, isAdmin, load, signin)) : [h('p', { class: 'muted small', text: 'No connectors yet.' })]),
-        ...(addable.length ? [h('h3', { class: 'sub', text: 'Add a connector' }), ...addable.map((entry) => catalogRow(entry, signin, load))] : []),
+        ...(servers.length ? servers.map((server) => serverRow(server, isAdmin, load, signin, entries.get(server.name) || [...entries.values()].find((e) => server.name.startsWith(`${e.id}_`) && server.url === e.url))) : [h('p', { class: 'muted small', text: 'No connectors yet.' })]),
+        entries.size ? h('p', { class: 'muted small' }, `${entries.size} more services are one click away in `, h('a', { href: '#/integrations/catalog', text: 'Add integration' }), '.') : null,
       );
     } catch (error) {
       content.replaceChildren(errorLine(error));
@@ -339,13 +344,66 @@ async function startSignIn(id) {
   }
 }
 
-function catalogRow(entry, signin, reload) {
+/** The secret name a connector's API key is saved under (one per connector, so each account has its own). */
+export function catalogSecretName(name) { return `${name.toUpperCase()}_API_KEY`; }
+
+/** Connector name for another account of a catalog service: github + "Work" → github_work. */
+export function accountConnectorName(id, label) {
+  const slug = String(label || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!slug) return '';
+  return `${id}_${slug}`.slice(0, 32).replace(/_+$/, '');
+}
+
+/**
+ * Ask for a catalog connector's API key, save it sealed (sent only to the
+ * service's host), then add the connector pointing at it. Resolves true when
+ * saved. `existing` is the connector already added without a key.
+ */
+export function catalogKeyDialog(entry, existing = null, connectorName = '') {
+  const header = entry.auth.slice(4);
+  const host = new URL(entry.url).host;
+  const server = existing?.name || connectorName || entry.id;
+  const name = catalogSecretName(server);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => { if (settled) return; settled = true; modal.close(); resolve(value); };
+    const input = h('input', { class: 'input', type: 'password', autocomplete: 'off', placeholder: 'Paste the API key', 'aria-label': `${entry.name} API key` });
+    const save = h('button', { class: 'btn primary', type: 'submit', text: 'Save and connect' });
+    const form = h('form', { class: 'prompt-dialog' },
+      entry.key_help ? h('p', { class: 'muted small', text: entry.key_help }) : null,
+      input,
+      h('p', { class: 'muted small', text: `Saved sealed on your server as ${name} and only ever sent to ${host}. It is never shown again.` }),
+      h('div', { class: 'modal-actions pair' },
+        h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => finish(false) }),
+        save,
+      ));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const value = input.value.trim();
+      if (!value) { input.focus(); return; }
+      save.disabled = true;
+      try {
+        await request(`/v1/me/secrets/${encodeURIComponent(name)}`, { method: 'PUT', body: { value, hosts: [host] } });
+        if (existing) await request(`/v1/mcp/servers/${encodeURIComponent(existing.id)}/refresh`, { method: 'POST' });
+        else await request('/v1/mcp/servers', { method: 'POST', body: { name: server, transport: 'http', url: entry.url, headers: { [header]: `${entry.key_prefix || ''}{{secret:${name}}}` } } });
+        finish(true);
+      } catch (error) {
+        save.disabled = false;
+        toast(error.message || "Can't reach the server");
+      }
+    });
+    const modal = openModal({ title: `Connect ${entry.name}${server !== entry.id ? ` (${server})` : ''}`, content: form, onClose: () => finish(false) });
+    window.setTimeout(() => input.focus(), 0);
+  });
+}
+
+function catalogRow(entry, signin, reload, existing = null) {
   const oauth = entry.auth === 'oauth';
   const key = entry.auth.startsWith('key:') ? entry.auth.slice(4) : null;
-  const button = h('button', { class: 'btn small', type: 'button', text: oauth ? 'Connect' : 'Add', disabled: oauth && !signin });
+  const button = h('button', { class: 'btn small', type: 'button', text: oauth ? 'Connect' : key ? 'Add key' : 'Add', disabled: oauth && !signin });
   button.addEventListener('click', async () => {
     if (key) {
-      toast(`Save the API key as a secret for ${new URL(entry.url).host} above, then add ${entry.name} below with the header ${key}: {{secret:NAME}}.`);
+      if (await catalogKeyDialog(entry, existing)) await reload();
       return;
     }
     button.disabled = true;
@@ -367,7 +425,7 @@ function catalogRow(entry, signin, reload) {
   );
 }
 
-function serverRow(server, isAdmin, reload, signin = false) {
+function serverRow(server, isAdmin, reload, signin = false, entry = null) {
   const endpoint = server.transport === 'http' ? (server.url || '') : (server.command || '');
   const transportLabel = server.transport === 'http' ? 'URL' : 'Command';
   const canDelete = isAdmin || server.scope === 'mine';
@@ -413,6 +471,9 @@ function serverRow(server, isAdmin, reload, signin = false) {
   const signInButton = server.scope === 'mine' && server.transport === 'http' && (health.action === 'signin' || server.account)
     ? h('button', { class: 'btn', type: 'button', text: server.account?.connected ? 'Sign in again' : 'Sign in', onclick: () => startSignIn(server.id) })
     : null;
+  const keyButton = server.scope === 'mine' && entry?.auth?.startsWith('key:') && health.label === 'Needs an API key'
+    ? h('button', { class: 'btn primary', type: 'button', text: 'Add key', onclick: async () => { if (await catalogKeyDialog(entry, server)) await reload(); } })
+    : null;
   const signOutButton = server.scope === 'mine' && server.account
     ? h('button', { class: 'btn', type: 'button', text: 'Sign out', onclick: async () => {
       try { await request(`/v1/mcp/servers/${encodeURIComponent(server.id)}/signin`, { method: 'DELETE' }); await reload(); } catch (error) { toast(error.message || "Can't reach the server"); }
@@ -431,8 +492,10 @@ function serverRow(server, isAdmin, reload, signin = false) {
     ),
     h('div', { class: 'settings-row' },
       canEdit ? h('label', { class: 'toggle' }, enabled, 'Enabled') : null,
+      keyButton,
       signInButton,
       signOutButton,
+      server.scope === 'mine' ? h('button', { class: 'btn', type: 'button', text: 'Projects', onclick: () => openIntegrationScope('mcp', server.id, server.name) }) : null,
       refresh,
       canDelete ? remove : null,
     ),
@@ -528,23 +591,66 @@ function toolsLine(tools) {
 // Pieces the Integrations destination shows on their own pages.
 export { sandboxSection, egressSection, secretsSection, mcpSection };
 
-/** The connector catalog as a grid of cards (Integrations → Browse). */
+/** Connect a second (third, ...) account of a catalog service under its own name. */
+async function addAnotherAccount(entry, signin, reload) {
+  const label = await promptDialog({ title: `Add another ${entry.name} account`, label: 'A short name for this account, such as work or personal', placeholder: 'work', maxLength: 20, confirmLabel: 'Continue' });
+  if (!label) return;
+  const name = accountConnectorName(entry.id, label);
+  if (!name || name === entry.id) { toast('Use letters or digits for the account name.'); return; }
+  try {
+    if (entry.auth.startsWith('key:')) { if (await catalogKeyDialog(entry, null, name)) await reload(); return; }
+    if (entry.auth === 'oauth' && !signin) { toast('Account sign-in isn’t turned on for this server.'); return; }
+    const server = await request('/v1/mcp/servers', { method: 'POST', body: { name, transport: 'http', url: entry.url } });
+    // Sign in with the other account on the page that opens.
+    if (entry.auth === 'oauth' && !server.account?.connected) await startSignIn(server.id);
+    await reload();
+  } catch (error) { toast(error.message || "Can't reach the server"); }
+}
+
+/** The connector catalog as searchable, grouped cards (Integrations → Browse). */
 export function catalogGrid(container, { onAdded } = {}) {
   container.replaceChildren(loading());
+  let query = '';
+  let data = null;
+  const search = h('input', { class: 'input catalog-search', type: 'search', placeholder: 'Search integrations', 'aria-label': 'Search integrations', autocomplete: 'off' });
+  const list = h('div', { class: 'catalog-groups' });
+  search.addEventListener('input', () => { query = search.value.trim().toLowerCase(); draw(); });
+  const draw = () => {
+    if (!data) return;
+    const { entries, servers, signin } = data;
+    const byName = new Map(servers.map((s) => [s.name, s]));
+    const shown = entries.filter((e) => !query || [e.name, e.description, e.category].some((t) => String(t || '').toLowerCase().includes(query)));
+    if (!shown.length) { list.replaceChildren(h('p', { class: 'muted', text: `No integration matches “${search.value.trim()}”. Add one by address under Connected.` })); return; }
+    const groups = new Map();
+    for (const e of shown) { const g = e.category || 'Other'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); }
+    list.replaceChildren(...[...groups].map(([title, items]) => h('section', { class: 'catalog-group' },
+      h('h3', { class: 'sub', text: title }),
+      h('div', { class: 'catalog-grid' }, ...items.map((entry) => card(entry, byName.get(entry.id), signin))),
+    )));
+  };
+  const reload = async () => { await load(); onAdded?.(); };
+  let servers = [];
+  const card = (entry, existing, signin) => {
+    const needsKey = existing && entry.auth.startsWith('key:') && connectorHealth(existing, signin).label === 'Needs an API key';
+    const row = catalogRow(entry, signin, reload, needsKey ? existing : null);
+    row.className = 'catalog-card';
+    if (existing && !needsKey) {
+      const others = servers.filter((s) => s.name.startsWith(`${entry.id}_`)).length;
+      row.querySelector('button').replaceWith(h('div', { class: 'settings-row' },
+        h('span', { class: 'status-chip tone-ok', text: others ? `Added · ${others + 1} accounts` : 'Added' }),
+        entry.auth === 'none' ? null : h('button', { class: 'btn small', type: 'button', text: 'Add another account', onclick: () => addAnotherAccount(entry, signin, reload) })));
+    }
+    return row;
+  };
   const load = async () => {
     try {
       const [result, catalog] = await Promise.all([request('/v1/mcp/servers'), request('/v1/mcp/catalog').catch(() => ({ data: [] }))]);
-      const servers = Array.isArray(result?.servers) ? result.servers : [];
-      const names = new Set(servers.map((s) => s.name));
       const entries = catalog?.data || [];
-      const signin = !!result?.signin_available;
       if (!entries.length) { container.replaceChildren(h('p', { class: 'muted', text: 'This server has no integration catalog yet. Add a connector by address under Connected.' })); return; }
-      container.replaceChildren(h('div', { class: 'catalog-grid' }, ...entries.map((entry) => {
-        const card = catalogRow(entry, signin, async () => { await load(); onAdded?.(); });
-        card.className = 'catalog-card';
-        if (names.has(entry.id)) card.querySelector('button').replaceWith(h('span', { class: 'status-chip tone-ok', text: 'Added' }));
-        return card;
-      })));
+      servers = Array.isArray(result?.servers) ? result.servers : [];
+      data = { entries, servers, signin: !!result?.signin_available };
+      if (!list.isConnected) container.replaceChildren(search, list);
+      draw();
     } catch (error) { container.replaceChildren(errorLine(error)); }
   };
   load();

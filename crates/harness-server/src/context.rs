@@ -45,13 +45,15 @@ pub async fn user_instructions(tx: &mut Tx, owner: Uuid) -> sqlx::Result<String>
 /// project's instructions. `None` when both are empty.
 pub async fn instructions_for(tx: &mut Tx, owner: Uuid, project: Option<Uuid>) -> sqlx::Result<Option<String>> {
     let global = user_instructions(tx, owner).await?;
-    let project_text: String = match project {
-        Some(id) => sqlx::query_scalar("SELECT instructions FROM projects WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .unwrap_or_default(),
-        None => String::new(),
+    let (project_text, docs): (String, Option<String>) = match project {
+        Some(id) => {
+            let row: Option<(String, Value)> = sqlx::query_as("SELECT instructions, document_set FROM projects WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?;
+            row.map(|(t, d)| (t, crate::projects::documents::prompt(&crate::projects::documents::parse(&d)))).unwrap_or_default()
+        }
+        None => (String::new(), None),
     };
     let mut parts = Vec::new();
     if !global.trim().is_empty() {
@@ -60,19 +62,38 @@ pub async fn instructions_for(tx: &mut Tx, owner: Uuid, project: Option<Uuid>) -
     if !project_text.trim().is_empty() {
         parts.push(format!("# Project instructions (apply to every chat in this project)\n{}", project_text.trim()));
     }
+    if let Some(d) = docs {
+        parts.push(d);
+    }
     Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }
 
 #[derive(Deserialize)]
 pub struct PutInstructions {
-    instructions: String,
+    instructions: Option<String>,
+    /// Document set for new projects: "standard" or "off".
+    new_project_documents: Option<String>,
+}
+
+async fn new_project_documents(tx: &mut Tx) -> sqlx::Result<String> {
+    Ok(sqlx::query_scalar("SELECT new_project_documents FROM user_instructions").fetch_optional(&mut **tx).await?.unwrap_or_else(|| "off".into()))
+}
+
+fn instructions_body(text: &str, docs: &str) -> Value {
+    json!({
+        "instructions": text,
+        "max_chars": MAX_INSTRUCTIONS,
+        "new_project_documents": docs,
+        "standard_documents": crate::projects::documents::standard_documents(),
+    })
 }
 
 pub async fn get_instructions(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     let text = user_instructions(&mut tx, u.user.id).await?;
+    let docs = new_project_documents(&mut tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({ "instructions": text, "max_chars": MAX_INSTRUCTIONS })))
+    Ok(Json(instructions_body(&text, &docs)))
 }
 
 pub async fn put_instructions(
@@ -80,18 +101,25 @@ pub async fn put_instructions(
     u: AuthUser,
     Json(body): Json<PutInstructions>,
 ) -> ApiResult<Json<Value>> {
-    let text = instructions_text(&body.instructions)?;
+    let text = body.instructions.as_deref().map(instructions_text).transpose()?;
+    if body.new_project_documents.as_deref().is_some_and(|d| d != "standard" && d != "off") {
+        return Err(ApiError::BadRequest("new_project_documents must be standard or off".into()));
+    }
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     sqlx::query(
-        "INSERT INTO user_instructions (owner_id, instructions) VALUES ($1, $2)
-         ON CONFLICT (owner_id) DO UPDATE SET instructions = EXCLUDED.instructions, updated_at = now()",
+        "INSERT INTO user_instructions (owner_id, instructions, new_project_documents) VALUES ($1, COALESCE($2, ''), COALESCE($3, 'off'))
+         ON CONFLICT (owner_id) DO UPDATE SET instructions = COALESCE($2, user_instructions.instructions),
+             new_project_documents = COALESCE($3, user_instructions.new_project_documents), updated_at = now()",
     )
     .bind(u.user.id)
     .bind(&text)
+    .bind(&body.new_project_documents)
     .execute(&mut *tx)
     .await?;
+    let text = user_instructions(&mut tx, u.user.id).await?;
+    let docs = new_project_documents(&mut tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({ "instructions": text, "max_chars": MAX_INSTRUCTIONS })))
+    Ok(Json(instructions_body(&text, &docs)))
 }
 
 // ---------- pinned knowledge ----------

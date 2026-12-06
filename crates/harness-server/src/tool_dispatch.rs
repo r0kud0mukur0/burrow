@@ -54,6 +54,7 @@ pub(crate) struct Dispatch {
     idle: tokio::sync::Notify,
     cleanup: Arc<approvals::Cleanup>,
     fatal: Mutex<Option<String>>,
+    rag_scope: Mutex<crate::rag::Scope>,
 }
 
 impl Dispatch {
@@ -61,7 +62,14 @@ impl Dispatch {
         let definitions: Vec<Value> = definitions.and_then(Value::as_array).into_iter().flatten()
             .filter_map(|v| v.get("function").cloned()).collect();
         let allowed = definitions.iter().filter_map(|v| v["name"].as_str().map(str::to_owned)).collect();
-        Arc::new(Self { state, spec, run, mcp, definitions, allowed, deadline, learning: Mutex::new(learning), records: Mutex::new(vec![]), active: AtomicBool::new(false), idle: Default::default(), cleanup: Default::default(), fatal: Default::default() })
+        let rag_scope=Mutex::new(spec.rag_scope.clone().unwrap_or_default());
+        Arc::new(Self { state, spec, run, mcp, definitions, allowed, deadline, learning: Mutex::new(learning), records: Mutex::new(vec![]), active: AtomicBool::new(false), idle: Default::default(), cleanup: Default::default(), fatal: Default::default(),rag_scope })
+    }
+    pub fn extend_rag_scope(&self,extra:&crate::rag::Scope)->crate::rag::Scope {
+        let mut scope=self.rag_scope.lock().unwrap();
+        for id in &extra.files {if !scope.files.contains(id) {scope.files.push(*id);}}
+        for id in &extra.knowledge {if !scope.knowledge.contains(id) {scope.knowledge.push(*id);}}
+        scope.clone()
     }
 
     pub fn records(&self) -> Vec<Record> { self.records.lock().unwrap().clone() }
@@ -109,13 +117,24 @@ impl Dispatch {
         let name = call.name.as_str();
         if let Some(error) = self.failure() { bail!("{error}"); }
         ensure!(self.allowed.contains(name), "tool {name:?} was not advertised for this run");
+        ensure!(!self.spec.autonomy.read_only || crate::task_status::consult_tool(name),"Consult roles have read-only file access; this action is unavailable");
         ensure!(call.arguments.is_object(), "tool arguments must be a JSON object");
         if call.parent.is_some() {
             ensure!(name != "code_mode", "recursive CodeMode is not allowed");
+            ensure!(name != crate::user_questions::TOOL, "ask_user must be called directly so the user has time to answer");
             for key in ["owner", "owner_id", "run_id", "conversation_id", "session_id", "workspace", "remote", "call_id", "project", "project_id", "workspace_root"] {
                 ensure!(call.arguments.get(key).is_none(), "{key} is server-controlled context, not a tool argument");
             }
         }
+        if let Some(ctx)=&self.spec.project { drop(crate::projects::execution::lease(&self.state.db,self.spec.owner,ctx).await?); }
+        let source = if self.spec.remote.is_some() { "connected computer" } else { "Burrow" };
+        crate::tool_policy::authorize(&self.state, &self.run, self.spec.owner, self.spec.run_id, name, &call.arguments, source).await?;
+        ensure!(!cancel.is_cancelled(), "call cancelled before execution");
+        approvals::POLICY_AUTHORIZED.scope((self.spec.owner,self.spec.run_id), self.execute_authorized(call,cancel)).await
+    }
+
+    async fn execute_authorized(self: &Arc<Self>, call: &Record, cancel: CancellationToken) -> anyhow::Result<ToolOutput> {
+        let name = call.name.as_str();
         if let Some(ctx)=&self.spec.project { drop(crate::projects::execution::lease(&self.state.db,self.spec.owner,ctx).await?); }
         let project=self.spec.project.as_ref().map(|context|crate::projects::execution::Call {context,pool:&self.state.db,message:self.spec.assistant_message_id,run:self.spec.run_id});
         if name == "code_mode" {
@@ -127,14 +146,27 @@ impl Dispatch {
         let mut snapshot = self.learning.lock().unwrap().clone();
         let args = call.arguments.to_string();
         let remote = self.spec.remote.as_ref().filter(|_| agent::is_agent_tool(name));
-        let result = if name == "code_mode" {
+        let rag_scope=self.rag_scope.lock().unwrap().clone();
+        let result = if name == crate::task_status::TOOL {
+            let reason=crate::task_status::reason(&call.arguments)?;
+            *self.fatal.lock().unwrap()=Some(reason.clone());
+            Ok(ToolOutput{text:reason,sources:vec![]})
+        } else if name == crate::user_questions::TOOL {
+            crate::user_questions::ask(&self.state, &self.run, &self.spec, &call.arguments).await
+        } else if name == "code_mode" {
             self.code_mode(call, cancel.clone()).await
         } else if name == "delegate_agent" {
             let _lease=if call.arguments["mode"]=="work" {
                 let project=project.context("Work delegation requires a project")?;
                 Some(project.begin(self.spec.owner,"run_shell",&call.arguments).await?)
             } else {None};
-            crate::provider_bridge::delegate(&self.state,&self.spec,&call.arguments).await
+            crate::provider_bridge::delegate(&self.state,&self.spec,&call.arguments,&self.run,&call.id,cancel.clone()).await
+        } else if name=="skill_group" {
+            let ctx=self.spec.project.as_ref().context("skill_group requires a project chat")?;
+            crate::learning::groups::run_tool(&self.state,self.spec.owner,ctx,&call.arguments).await
+        } else if name=="project_secret" {
+            let ctx=self.spec.project.as_ref().context("Credentials require a project chat")?;
+            crate::credentials::run(&self.state,self.spec.owner,ctx,&call.arguments).await
         } else if name=="project_map" {
             let ctx=self.spec.project.as_ref().context("project_map is unavailable outside a project")?;
             let value=crate::projects::tool(&self.state.db,self.spec.owner,ctx,self.spec.assistant_message_id,self.spec.run_id,&call.arguments).await?;
@@ -162,8 +194,8 @@ impl Dispatch {
                 None if crate::artifact_tools::handles(name) => crate::artifact_tools::run_in(&self.state, self.spec.owner, crate::artifacts::ArtifactScope { conversation_id: Some(self.spec.conversation_id), project_id: self.spec.project.as_ref().map(|p| p.id) }, name, &args).await,
                 None if autonomy::tools::handles(name) => autonomy::tools::run_scoped(&self.state, &self.spec, &self.run, &call.id, name, &args, cancel).await,
                 None if self.mcp.handles(name) => mcp::call(&self.state, &mcp::CallContext { owner: self.spec.owner, run_id: self.spec.run_id, conversation_id: self.spec.conversation_id, cancel }, &self.mcp, name, &args).await,
-                None => tools::run(&tools::ToolCtx { cfg: &self.state.cfg, sandboxes: self.state.sandboxes.as_deref(), owner: self.spec.owner, env: self.state.sbx.exec_env(), project,
-                    rag: if self.spec.tools { self.state.rag.as_deref().zip(self.spec.rag_scope.as_ref()) } else { None } }, name, &args).await,
+                None => tools::run(&tools::ToolCtx { cfg: &self.state.cfg, sandboxes: self.state.sandboxes.as_deref(), owner: self.spec.owner, env: self.state.sbx.exec_env(self.spec.owner), project,
+                    rag: if self.spec.tools { self.state.rag.as_deref().map(|rag|(rag,&rag_scope)) } else { None } }, name, &args).await,
             }
         };
         if self.private_source(name) {
@@ -183,7 +215,7 @@ impl Dispatch {
     }
 
     fn private_source(&self, name: &str) -> bool {
-        name=="browser" || name=="project_map" || (self.spec.project.is_some() && agent::is_agent_tool(name)) || crate::lifeos::is_tool(name) || name == "memory" || crate::rag::Rag::is_tool(name) || crate::artifact_tools::handles(name) || self.mcp.handles(name)
+        name=="skill_group" || name=="project_secret" || name=="browser" || name=="project_map" || (self.spec.project.is_some() && agent::is_agent_tool(name)) || crate::lifeos::is_tool(name) || name == "memory" || crate::rag::Rag::is_tool(name) || crate::artifact_tools::handles(name) || self.mcp.handles(name)
     }
 
     async fn persist_context(&self) -> anyhow::Result<()> {
@@ -233,7 +265,11 @@ impl Dispatch {
 fn executor() -> harness_code_mode::Executor {
     #[cfg(test)]
     {
-        let path = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join(if cfg!(windows) { "harness-code-mode-worker.exe" } else { "harness-code-mode-worker" });
+        // Support both Cargo's deps/ and build/<crate>/<hash>/out/ test layouts.
+        let name = if cfg!(windows) { "harness-code-mode-worker.exe" } else { "harness-code-mode-worker" };
+        let path = std::env::current_exe().unwrap().ancestors().skip(1)
+            .map(|dir| dir.join(name)).find(|path| path.is_file())
+            .expect("build the packaged CodeMode worker before server tests");
         return harness_code_mode::Executor::with_worker_path(path).expect("build the packaged CodeMode worker before server tests");
     }
     #[cfg(not(test))]

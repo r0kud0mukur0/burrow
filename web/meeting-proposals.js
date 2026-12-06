@@ -1,5 +1,5 @@
 import { request, getToken } from './api.js';
-import { h, openModal, confirmDialog } from './ui.js';
+import { h, openModal, confirmDialog, readableText, readableValue } from './ui.js';
 import { WhiteboardEditor } from './whiteboard.js';
 import { SheetEditor } from './sheet.js';
 import { DashboardEditor } from './dashboard.js';
@@ -138,8 +138,10 @@ export function openMeetingProposals({ meetingId, model = '', onOpenArtifact }) 
       p.preview_document ? canvas : h('p', { text: 'No preview is available yet.' }),
       h('details', {}, h('summary', { text: 'Technical details' }),
         h('p', { class: 'small muted', text: `Source transcript ${p.transcript_revision}, notes ${p.notes_revision} · ${new Date(p.generated_at || p.created_at).toLocaleString()} · ${p.model || 'No model result'}` }),
-        h('h4', { text: 'Exact operations' }), h('pre', { class: 'meeting-proposal-json', tabindex: 0, text: JSON.stringify(p.operations || [], null, 2) }),
-        h('h4', { text: 'Complete resulting document' }), h('pre', { class: 'meeting-proposal-json', tabindex: 0, text: JSON.stringify(p.preview_document || {}, null, 2) }),
+        h('h4', { text: 'Exact operations' }), (p.operations || []).length
+          ? h('ul', { class: 'meeting-proposal-json', tabindex: 0 }, ...p.operations.map(op => h('li', { class: 'small', text: readableText(op) })))
+          : h('p', { class: 'small muted', text: 'No operations.' }),
+        h('h4', { text: 'Complete resulting document' }), readableValue(p.preview_document, 'No preview document yet.'),
         h('p', { class: 'small meeting-proposal-hash', text: `Content hash: ${p.content_hash || 'Not generated'}` })), errorLine, applied,
       h('div', { class: 'row-actions' }, apply, discard, open),
     );

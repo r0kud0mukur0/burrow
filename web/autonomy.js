@@ -11,7 +11,7 @@ function when(value) {
   return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-export function openInbox({ container, onOpenConversation, onUnreadChanged } = {}) {
+export function openInbox({ container, onOpenConversation, onOpenImport, onUnreadChanged } = {}) {
   const modal = mountView({ container, sheet: true, title: 'Notifications' });
   const body = modal.body;
   let unread = 0;
@@ -27,6 +27,7 @@ export function openInbox({ container, onOpenConversation, onUnreadChanged } = {
   const setUnread = (count) => {
     unread = Number(count) || 0;
     unreadText.textContent = `${unread} unread`;
+    markAll.disabled = !unread;
     onUnreadChanged?.(unread);
   };
 
@@ -78,8 +79,15 @@ export function openInbox({ container, onOpenConversation, onUnreadChanged } = {
       actions.append(unreadBtn);
     }
     const node = h('article', { class: `notification${isUnread ? ' unread' : ''}${item.kind === 'job_failed' ? ' failed' : ''}` }, head, bodyNode, actions);
-    const open = h('button', { class: 'btn', type: 'button', text: item.conversation_id ? 'Open chat' : 'Mark read' });
+    const open = h('button', { class: 'btn', type: 'button', text: item.conversation_id ? 'Open chat' : item.import_id ? 'Open import' : 'Mark read' });
     actions.prepend(open);
+    if (item.kind === 'skill_suggestion') {
+      // Accept or dismiss on the Tool groups page.
+      actions.prepend(h('button', { class: 'btn primary', type: 'button', text: 'Review suggestion', onclick: async () => {
+        modal.close();
+        (await import('./learning.js')).openLearning({ section: 'groups' });
+      } }));
+    }
 
     open.addEventListener('click', async () => {
       open.disabled = true;
@@ -95,6 +103,11 @@ export function openInbox({ container, onOpenConversation, onUnreadChanged } = {
       if (item.conversation_id) {
         onOpenConversation?.(item.conversation_id);
         modal.close();
+        return;
+      }
+      if (item.import_id) {
+        modal.close();
+        onOpenImport?.(item.import_id);
         return;
       }
       node.replaceWith(renderItem(nextItem));
@@ -160,7 +173,7 @@ export function openInbox({ container, onOpenConversation, onUnreadChanged } = {
     } catch (error) {
       toast(error.message || "Can't reach the server");
     } finally {
-      markAll.disabled = false;
+      markAll.disabled = !unread;
     }
   });
 

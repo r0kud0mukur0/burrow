@@ -4,7 +4,7 @@ import { RunController } from '../../web/runs.js';
 import { MessageView } from '../../web/messages.js';
 
 test('inner activity survives filtered output and restores terminal state', () => {
-  const chat = { assistantId: 'message', toolActivities: new Map(), sources: new Map(), updateStreamingNode() {} };
+  const chat = { currentAssistant: () => null, assistantId: 'message', toolActivities: new Map(), sources: new Map(), updateStreamingNode() {} };
   const controller = new RunController(chat);
   const send = (event, data) => controller.apply({ event, data });
   send('tool.started', { id: 'outer', name: 'code_mode', arguments: {} });

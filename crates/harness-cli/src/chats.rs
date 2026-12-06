@@ -34,6 +34,9 @@ pub struct SendArgs {
     /// Print the model's thinking (to stderr)
     #[arg(short = 't', long)]
     pub thinking: bool,
+    /// Queue a follow-up in an existing chat; read between model/tool steps.
+    #[arg(long, conflicts_with_all = ["project", "mode"])]
+    pub queue: bool,
     /// Coding mode for the chat: build runs tools, plan only plans
     #[arg(long, value_parser = ["build", "plan"])]
     pub mode: Option<String>,
@@ -612,9 +615,15 @@ pub async fn send_cmd(cfg: &mut Config, a: SendArgs) -> anyhow::Result<()> {
     }
 
     if !text.trim().is_empty() {
+        if a.queue {
+            let id=conv_id.as_deref().context("--queue requires --conv or --continue")?;
+            let result=c.call_with_headers(Method::POST,&format!("/v1/conversations/{id}/messages"),Some(&json!({"content":text,"attachments":attachments,"stream":false,"queue_if_busy":true})),&[("Idempotency-Key",uuid::Uuid::new_v4().to_string())]).await?;
+            emit(&result);return remember(cfg,id.to_string());
+        }
         let id = send(&c, cfg, conv_id.as_deref(), &text, model.as_deref(), a.thinking, project, a.mode.as_deref(), &attachments).await?;
         return remember(cfg, id);
     }
+    if a.queue { return Err(output::usage("--queue needs a message")); }
     if !attachments.is_empty() {
         return Err(output::usage("attachments need a message: burrow chat --attach FILE \"what to do with it\""));
     }
@@ -693,6 +702,8 @@ impl Render {
                 }
             }
             "run.queued" if !quiet => eprintln!("{DIM}(waiting for the model){RESET}"),
+            "run.retrying" if !quiet => eprintln!("{DIM}\n(reconnecting to the same model; incomplete output above is discarded){RESET}"),
+            "run.retry_resumed" if !quiet => eprintln!("{DIM}(continuing from saved progress){RESET}"),
             "thinking.delta" if !quiet => {
                 if show_thinking {
                     eprint!("{DIM}{}{RESET}", terminal::visible(&s(&d["text"])));

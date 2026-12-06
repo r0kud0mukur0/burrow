@@ -1,0 +1,12 @@
+.git
+.agent-briefs
+.env
+**/.env
+**/secrets
+**/*.key
+target
+web/node_modules
+ios/build
+ios/HarnessKit/.build
+DerivedData
+dist

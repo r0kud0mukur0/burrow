@@ -52,8 +52,8 @@ async fn model_run(st: &AppState, mock: &Mock, mut spec: runs::RunSpec, source: 
                 if matches!(decision,Decision::Stop) { run.cancel_token().cancel(); }
                 else if !matches!(decision,Decision::Ignore) {
                     let approved = matches!(decision,Decision::Approve);
-                    assert!(st.approvals.answer(db::new_id(),run_id,id,approvals::Decision { approved,always:None,outcome:"approved",by:None,reason:None }).is_err());
-                    st.approvals.answer(owner,run_id,id,approvals::Decision { approved,always:None,outcome:if approved {"approved"} else {"denied"},by:Some("QA".into()),reason:None }).unwrap();
+                    assert!(st.approvals.answer(db::new_id(),run_id,id,approvals::Decision { approved,always:None,outcome:"approved",by:None,reason:None,answer:None }).is_err());
+                    st.approvals.answer(owner,run_id,id,approvals::Decision { approved,always:None,outcome:if approved {"approved"} else {"denied"},by:Some("QA".into()),reason:None,answer:None }).unwrap();
                 }
             }
             let end = event.is_end(); events.push(event); if end { break; }
@@ -99,7 +99,7 @@ await tools.call('artifact_edit',{artifact_id:a.artifact_id,expected_revision:a.
 await Promise.all([tools.call('artifact_read',{artifact_id:a.artifact_id,range:'A1:B1'}),tools.call('artifact_list',{})]);
 return 'filtered';"#;
         let (message,events) = model_run(&st,&mock,spec(&st,owner.id).await,program,Decision::Approve,20).await;
-        assert_eq!(events.iter().filter(|e|e.kind=="approval.requested").count(),2);
+        assert_eq!(events.iter().filter(|e|e.kind=="approval.requested").count(),4);
         assert_eq!(events.iter().filter(|e|e.kind=="tool.started" && e.data["parent_call_id"].is_string()).count(),4);
         assert!(!events.iter().any(|e|e.kind=="tool.failed" || e.kind=="run.failed"),"{events:?}");
         let mut tx=db::tenant_tx(&pool,owner.id).await.unwrap();
@@ -130,7 +130,7 @@ return 'filtered';"#;
 
         let other_id=serde_json::from_str::<Value>(&artifact_tools::run(&st,other.id,"artifact_create",r#"{"kind":"sheet","title":"Other private"}"#).await.unwrap().text).unwrap()["artifact_id"].as_str().unwrap().to_owned();
         let source=format!("for (const [n,a] of [['artifact_read',{{artifact_id:'{other_id}'}}],['artifact_list',{{owner_id:'{}'}}],['code_mode',{{code:'return 1'}}],['unknown',{{}}]]) {{ try {{ await tools.call(n,a); }} catch (_) {{}} }} return 'filtered';",other.id);
-        let (_,events)=model_run(&st,&mock,spec(&st,owner.id).await,&source,Decision::Ignore,10).await;
+        let (_,events)=model_run(&st,&mock,spec(&st,owner.id).await,&source,Decision::Approve,10).await;
         assert_eq!(events.iter().filter(|e|e.kind=="tool.failed").count(),2); // unknown/recursive rejected by executor before dispatch
         assert!(events.iter().any(|e|e.data["preview"].as_str().is_some_and(|s|s.contains("server-controlled"))));
 
@@ -138,7 +138,7 @@ return 'filtered';"#;
             let title=if private {"<private>CODE_SECRET</private>"} else {"External reference"};
             artifact_tools::run(&st,owner.id,"artifact_create",&json!({"kind":"sheet","title":title}).to_string()).await.unwrap();
             let source="await tools.call('artifact_list',{}); try { await tools.call('memory',{target:'memory',operations:[{action:'add',content:'Derived context preference'}]}); } catch (_) {} return 'filtered';";
-            let (message,events)=model_run(&st,&mock,spec(&st,owner.id).await,source,Decision::Ignore,10).await;
+            let (message,events)=model_run(&st,&mock,spec(&st,owner.id).await,source,Decision::Approve,10).await;
             let mut tx=db::tenant_tx(&pool,owner.id).await.unwrap();
             let saved=store::get_message(&mut tx,message).await.unwrap();
             let statuses:Vec<String>=sqlx::query_scalar("SELECT status FROM learning_events WHERE conversation_id=$1").bind(saved.conversation_id).fetch_all(&mut *tx).await.unwrap();
@@ -157,8 +157,21 @@ return 'filtered';"#;
 }
 
 async fn remote_overlap_and_caller_drop(st: &AppState, owner: Uuid) {
+    // Enforce read-only scope even if an erroneous schema advertises mutating tools.
+    let mut consultant=spec(st,owner).await;
+    consultant.autonomy.read_only=true;
+    let run=st.runs.insert_test_run(consultant.run_id,owner,consultant.conversation_id);
+    let defs=json!([{"function":{"name":"run_shell"}},{"function":{"name":"write_file"}},tool_dispatch::definition()]);
+    let readonly=tool_dispatch::Dispatch::new(st.clone(),Arc::new(consultant),run.clone(),Default::default(),Some(&defs),None,Default::default());
+    for name in ["run_shell","write_file","code_mode"] {
+        let result=readonly.call(name.into(),name.into(),json!({}),None,Default::default()).await;
+        assert_eq!(result.status,"failed");
+        assert!(result.text.contains("read-only file access"));
+    }
+    assert!(st.approvals.pending_for(owner).is_empty());
     let mut spec=spec(st,owner).await;
     let mut tx=db::tenant_tx(&st.db,owner).await.unwrap();
+    sqlx::query("INSERT INTO tool_approval_preferences(owner_id,mode) VALUES($1,'auto') ON CONFLICT(owner_id) DO UPDATE SET mode='auto'").bind(owner).execute(&mut *tx).await.unwrap();
     let session=agent::upsert(&mut tx,owner,spec.conversation_id,"QA host","C:/qa-selected-workspace","windows","powershell",Some("ask")).await.unwrap(); tx.commit().await.unwrap();
     spec.remote=Some(agent::RemoteCtx { session_id:session.id,host:session.host.clone() });
     let run=st.runs.insert_test_run(spec.run_id,owner,spec.conversation_id);
@@ -181,6 +194,8 @@ async fn remote_overlap_and_caller_drop(st: &AppState, owner: Uuid) {
     assert_eq!(context.records().iter().filter(|r|r.parent.is_some()).count(),6);
 
     // Hold the actual audit row through caller drop: the invocation stays owned until COMMIT/close.
+    let mut tx=db::tenant_tx(&st.db,owner).await.unwrap();
+    sqlx::query("UPDATE tool_approval_preferences SET mode='manual' WHERE owner_id=$1").bind(owner).execute(&mut *tx).await.unwrap(); tx.commit().await.unwrap();
     let dispatch=context.clone();
     let task=tokio::spawn(async move { dispatch.call("approval-outer".into(),"code_mode".into(),json!({"code":"await tools.call('write_file',{path:'never.txt',content:'never'}); return 1;"}),None,tokio_util::sync::CancellationToken::new()).await });
     let events=run.subscribe(0); tokio::pin!(events);

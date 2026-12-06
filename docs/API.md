@@ -40,7 +40,7 @@ When `HARNESS_TAILSCALE=1`, other routes must arrive through `tailscale serve`: 
 
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| GET | `/v1/models` | | OpenAI-style `{data: [{id}]}`: the model IDs reported by the configured engine (for example `llama3.1:8b`, `qwen2.5:32b`); the first is the default unless `HARNESS_DEFAULT_MODEL` is set |
+| GET | `/v1/models` | `?all=1` for every model the engine lists | `{object: "list", data: [{id, name, provider, group, efforts, effort}], default, source}`. `source` is `offered` (the admin's list from `/v1/admin/settings/models`, in its order), `auto` (no list configured: the default model, models the user's recent chats used and effort families such as DeepSeek, plus everything a small local engine lists; at most 10 picker rows) or `all`. `name` is the admin's display name, else the engine's name without a `Vendor: ` prefix, else a cleaned-up id (`meta-llama/llama-3.3-70b-instruct:free` -> `Llama 3.3 70B Instruct (free)`). `efforts` lists a model's effort-variant ids lowest first (e.g. `deepseek-instant`..`deepseek-max`), or `null`; `effort` is the variant's label. `default` is the engine default (`HARNESS_DEFAULT_MODEL` or the first model it lists), or the first offered model when the default is not offered. For users who may use a workspace runtime, `data` also ends with the account models (`account: true`, `group` "Claude (your account)" or "Codex (your account)"): ids `claude`, `codex`, `claude:<model>` or `codex:<model>` (list from `HARNESS_ACCOUNT_MODELS`), each with effort variants `<id>@low|medium|high|xhigh` (and `@max` for Claude) shaped like an engine effort family. A chat on those ids is answered by the user's own Claude Code or Codex CLI in their runtime, given the instructions and up to 200,000 characters of the conversation (oldest turns dropped first). With tools on (Build mode), the CLI gets the run's tools as an MCP server named `burrow` for that reply: calls go back through `POST /v1/provider-bridge/tools` (MCP JSON-RPC, a per-reply `htb_` capability that closes when the reply ends, reachable from the workspace only through the egress proxy's fixed route) and run in the same dispatcher as local-model tool calls, with the same approvals and `tool.*` events. `delegate_agent` is offered there as `ask_local_model` (`{prompt}` → the local model). The user's kept cloud models follow (`provider: "api"`, `group` = connection name, `connection` = its slug): ids `api:<slug>/<model>` with `@low|medium|high` effort variants (sent as `reasoning_effort`, or OpenRouter's `reasoning.effort`). They run as full chats (tools, memory, approvals) against the connection's endpoint and don't wait for a local engine slot. When the engine is unreachable, the engine models are left out, `default` becomes `claude` (or the first cloud model), and `engine_error` says why, instead of failing with `502` |
 | GET | `/v1/conversations` | `?q=&limit=&before=&archived=&project_id=` | `{data: [conversation], next_before}`, newest first; project UUID filters one project, `none` selects unassigned chats |
 | POST | `/v1/conversations` | `{title?, model?, system_prompt?, project_id?}` | 201 conversation; optional project binding is immutable |
 | GET | `/v1/conversations/{id}` | | `{conversation, messages, active_run_id}`; `messages` is the active branch, root first |
@@ -68,7 +68,7 @@ All project routes require a Burrow account and enforce owner isolation. Creatin
 | GET | `/v1/projects` | `?before=<UUID>&limit=50&archived=false` | `{data, next_before, capabilities:{sandbox:{available,reason},agent:{available:true}}}`; maximum page size 200 |
 | POST | `/v1/projects` | `{name,kind:"sandbox"|"agent",agent_session_id?}` | 201 project; agent requires an owned session, sandbox forbids a session |
 | GET | `/v1/projects/{id}` | | Project |
-| PATCH | `/v1/projects/{id}` | `{expected_revision,name?,archived?}` | Updated project; does not delete files or rebind its source |
+| PATCH | `/v1/projects/{id}` | `{expected_revision,name?,archived?,instructions?,document_set?}` | Updated project; does not delete files or rebind its source. `document_set` is `{mode: "standard"|"custom"|"off", documents?: [{path, purpose}]}`: the documents Burrow keeps current in this project. `custom` needs 1–30 documents with relative paths (≤200 characters, no `..`) and purposes ≤300 characters; other modes drop `documents`. Projects return their `document_set`; chats in the project get the matching rule, and only those chats |
 | GET | `/v1/projects/{id}/conversations` | `?before=<timestamp>&limit=50&archived=false` | `{data,next_before}` |
 | GET | `/v1/projects/{id}/map` | | `{project,nodes,edges,complete:false}` |
 | PATCH | `/v1/projects/{id}/map` | `{expected_revision,upsert_nodes?,delete_node_ids?,upsert_edges?,delete_edge_ids?}` | Updated map; one atomic revision change |
@@ -158,7 +158,7 @@ return { a, b };
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/v1/mcp/catalog` | Well-known connectors: `{data: [{id, name, url, auth, description}]}`. `auth` is `oauth`, `none` or `key:<header>`. |
+| GET | `/v1/mcp/catalog` | Well-known connectors: `{data: [{id, name, category, url, auth, description, key_prefix?, key_help?}]}`. `auth` is `oauth`, `none` or `key:<header>`; for a key, send the header as `key_prefix` + `{{secret:NAME}}` (for example `Bearer {{secret:GITHUB_API_KEY}}`), and `key_help` says where to get the key. Every `oauth` entry supports self-registration. |
 | POST | `/v1/mcp/servers/{id}/signin` | Start account sign-in for one of your own web connectors. Returns `{url}` to open in a browser. |
 | DELETE | `/v1/mcp/servers/{id}/signin` | Sign out: forgets the tokens and the `Authorization` header. |
 | GET | `/v1/mcp/oauth/callback` | Where the service sends the browser back. Needs no Burrow session; the single-use `state` (valid 15 minutes) identifies the sign-in. |
@@ -260,7 +260,7 @@ Downloaded files are private owner files with generated storage IDs and safe bas
 
 | event | data |
 |---|---|
-| `context.compacted` | `{reason: "conversation", messages_summarized, tokens_before, tokens_after}` or `{reason: "tool_output", pruned, tokens_before, tokens_after}`: older history was summarized, or old tool outputs were shortened, to fit the context window |
+| `context.compacted` | `{reason: "conversation", messages_summarized, tokens_before, tokens_after, memories_saved}` or `{reason: "tool_output", pruned, tokens_before, tokens_after}`: older history was summarized, or old tool outputs were shortened, to fit the context window. `memories_saved` counts "for later" details kept as memories (origin `compact`, scoped to the chat's project) |
 
 ### Settings (environment)
 
@@ -308,7 +308,7 @@ Run stream events: `approval.requested` (data = `approval`) and `approval.resolv
 | POST | `/v1/agent/sessions` | `{host, cwd, os?, shell?, mode?, conversation_id?, title?, model?}` | 201 `{session, conversation}`; with `conversation_id` it resumes that session (host/cwd updated) |
 | GET | `/v1/agent/sessions` | | `{data: [session]}`, online first, then most recently seen |
 | GET | `/v1/agent/sessions/{id}` | | `session` |
-| PATCH | `/v1/agent/sessions/{id}` | `{mode?: "ask"\|"edits"\|"yolo", clear_rules?: true}` | `session` — any client can loosen or tighten the policy, takes effect on the next tool call |
+| PATCH | `/v1/agent/sessions/{id}` | `{clear_rules?: true}` | `session` — clears legacy rules; mode changes return 400 with the new settings location |
 | DELETE | `/v1/agent/sessions/{id}` | | 204; the conversation stays as a plain chat |
 | GET | `/v1/agent/sessions/{id}/connect` | | SSE held open by the CLI (see below); while it is open the session is online |
 | POST | `/v1/agent/tool-output` | `{request_id, text}` | 204 — live output of a running tool (shown as `tool.output`) |
@@ -316,7 +316,11 @@ Run stream events: `approval.requested` (data = `approval`) and `approval.resolv
 
 `session` = `{id, conversation_id, host, cwd, os, shell, mode, allow_rules: [{tool, command?}], online, title, active_run_id, created_at, last_seen_at}`.
 
-**Policy** (`mode`): `ask` (default): `read_file`, `list_files`, `search_files` run; `write_file`, `edit_file`, `run_shell` need approval. `edits`: file writes run, shell asks. `yolo` (`burrow agent --yolo`): everything runs. "Always" answers add `allow_rules`.
+**Tool approval policy:** GET/PUT `/v1/me/tool-approvals` reads or saves `{mode: "manual"|"auto"}`. Accounts without a saved preference default to Manual. GET/PUT `/v1/admin/settings/tool-approvals` manages `{enforcement: "user_choice"|"manual"|"auto", safe_commands: string[]}`. Admin enforcement applies to every account, including administrators; forced modes reject user changes with 403. Responses expose the effective mode and server-defined command presets. Only exact preset commands can be selected; added arguments, chaining, redirects and extra execution arguments do not match. No presets are enabled initially.
+
+The server reloads policy before each model tool action, including CodeMode children and subagents. Manual asks once per action, except selected command presets. Auto skips approval prompts, while project access controls and tool validation remain in force. `ask_user` always waits for an answer; CodeMode's wrapper delegates approval to each child call. Pending prompts still need an answer after a policy change. Legacy agent `mode` and `allow_rules` fields remain readable for compatibility but no longer authorize execution. Configure policy in web/iOS Settings → Tool approvals or Admin → Tool approval policy.
+
+CLI: `burrow approval mode [manual|auto]` reads or sets the account preference. Administrators use `burrow approval policy` to list enforcement and available presets, then `burrow approval policy --enforcement manual --command pwd` to replace the allowed list. Repeat `--command` for additional presets or use `--clear-commands`. All support `--json`. `burrow agent --mode manual|auto` and `/mode manual|auto` use the same account preference; `--yolo` is an explicit Auto alias, subject to admin enforcement.
 
 **Agent tools** offered to the model on agent conversations: `run_shell {command, timeout_s?}`, `read_file {path, offset?, limit?}`, `write_file {path, content}`, `edit_file {path, old_string, new_string, replace_all?}`, `list_files {path?, recursive?}`, `search_files {pattern, path?, glob?}` (plus `web_search`/`fetch_url` on the server). The CLI confines file paths to `dir`.
 
@@ -377,7 +381,7 @@ Burrow keeps per-user **memory** (short facts) and **skills** (markdown procedur
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/v1/learning/settings` | | `settings` |
-| PATCH | `/v1/learning/settings` | `{memory_enabled?, review_enabled?, auto_apply?}` | `settings` |
+| PATCH | `/v1/learning/settings` | `{memory_enabled?, review_enabled?, auto_apply?, compact_at?, compact_memories?}` | `settings`. `compact_at` is the share of the context (0.3–0.95) at which a long chat is summarised; `null` returns to the server default, shown as `compact_default`. `compact_memories` keeps details for later as memories while summarising (needs `memory_enabled`) |
 | GET | `/v1/learning/cards` | `?status=&conversation_id=&limit=` | `{data: [card], pending: n}`, newest first |
 | POST | `/v1/learning/cards/{id}/approve` | | `card` (applies a pending change; the user vouches for it) |
 | POST | `/v1/learning/cards/{id}/reject` | | `card` |
@@ -386,11 +390,11 @@ Burrow keeps per-user **memory** (short facts) and **skills** (markdown procedur
 | POST | `/v1/learning/review/{conversation_id}` | | `{data: [card]}`; runs a review now (waits for the engine) |
 | POST | `/v1/learning/curate` | | curator report (see below) |
 | POST | `/v1/learning/import/hermes` | `{memory_md?, user_md?, skills: [{dir, skill_md, files?: {path: text}, pinned?, locked?}], overwrite?}` | `{memory_imported, memory_pending, memory_skipped, skills_imported, skills_pending, skills_skipped, files_skipped}`; each change is also a card |
-| GET | `/v1/memory` | `?store=user\|memory&status=active\|archived\|removed&q=`; add `compact=true&limit=30` for bounded current cards | `{data: [memory]}` or `{data: [compact_card]}` |
+| GET | `/v1/memory` | `?store=user\|memory&status=active\|archived\|removed&q=&project=ID`; add `compact=true&limit=30` for bounded current cards | `{data: [memory]}` or `{data: [compact_card]}` |
 | GET | `/v1/memory/{id}` | | Full owner-visible entry, including removed/expired entries |
 | GET | `/v1/memory/export` | | `{version: 1, data: [memory]}`; active and archived entries |
-| POST | `/v1/memory` | `{store?: "memory"\|"user", content, valid_from?, valid_until?}` | 201 `memory`; 409 if already remembered |
-| PATCH | `/v1/memory/{id}` | `{content?, store?, status?: "active"\|"archived", valid_from?, valid_until?}` | `memory`; null clears a validity bound, omission keeps it. A content edit clears its taint mark; provenance remains |
+| POST | `/v1/memory` | `{store?: "memory"\|"user", content, valid_from?, valid_until?, project_id?}` | 201 `memory`; 409 if already remembered. A memory with `project_id` is a project memory: it is only added to that project's chats |
+| PATCH | `/v1/memory/{id}` | `{content?, store?, status?: "active"\|"archived", valid_from?, valid_until?, project_id?}` | `memory`; null clears a validity bound, omission keeps it. `project_id` moves it into a project (a project memory; 404 if you can't see the project), null makes it global again. A content edit clears its taint mark; provenance remains |
 | DELETE | `/v1/memory/{id}` | `?permanent=true` for permanent forget; default false | 204; default marks removed, permanent purges the memory and associated card/proposal/undo copies |
 | GET | `/v1/skills` | `?archived=true` | `{data: [skill]}` (archived ones only with the flag) |
 | POST | `/v1/skills` | `{name, description?, category?, triggers?, body?}` or `{skill_md}` | 201 `skill_detail` |
@@ -398,6 +402,14 @@ Burrow keeps per-user **memory** (short facts) and **skills** (markdown procedur
 | PATCH | `/v1/skills/{name}` | `{description?, category?, triggers?, body?, skill_md?, pinned?, locked?, state?: "active"\|"archived"}` | `skill_detail` |
 | DELETE | `/v1/skills/{name}` | | 204 (ledgered, so it can be rolled back) |
 | GET | `/v1/skills/{name}/file` | `?path=references/…` | `{path, content}` |
+| GET | `/v1/skills/groups` | | `{data: [group], ungrouped}`; `group` = `{key, name, keywords, everywhere, project_ids, skills, skill_names}`. `ungrouped` counts active skills not tied to a tool (always on) |
+| POST | `/v1/skills/groups/auto` | `{}` | `{grouped, data: [group]}`. Puts ungrouped skills into groups by tool, from their name (`stripe`, `stripe-…`) or category. New groups start on everywhere |
+| PUT | `/v1/skills/groups/{key}` | `{everywhere, project_ids?, name?, keywords?}` | `group`. Off (`everywhere: false`) keeps every member skill out of chats except in `project_ids` (0–200, not archived). Creates the group if new. Copied onto each member's project assignment (`/v1/integration-scopes/skill/{id}`) |
+| PUT | `/v1/skills/{name}/group` | `{group: key\|null}` | `{name, tool_group}`. Joining takes on the group's choice; null takes it out of grouping and back on everywhere |
+| GET | `/v1/skills/groups/suggestions` | `?status=pending\|accepted\|dismissed&project=ID` | `{data: [suggestion]}`; `suggestion` = `{id, project_id, project_name, tool_group, group_name, skills, conversation_id, reason, status, created_at}` |
+| POST | `/v1/skills/groups/suggestions/{id}/accept` or `/dismiss` | `{}` | `suggestion`. Accept turns the group on for that project |
+
+When a live project chat mentions one of a group's keywords (whole words) and that group is off in the project, Burrow makes one suggestion per project and group and sends a `skill_suggestion` notification (it carries the chat's `conversation_id`). Scheduled jobs never make suggestions. Once you use groups, the daily curator also groups newly added skills.
 | GET | `/v1/skills/{name}/ledger` | | `{data: [ledger_entry]}` |
 | GET | `/v1/skills/ledger` | `?name=&limit=` | `{data: [ledger_entry]}`, newest first |
 | GET | `/v1/skills/ledger/{id}` | | `{entry, before, after}`, with `before` and `after` as SKILL.md text (null when the skill did not exist) |
@@ -448,14 +460,45 @@ The report is `{ran_at, skills: {checked, marked_stale, archived, reactivated, o
 
 Import from Hermes Agent on the server host with `harness import-hermes --email you@example.com [--dir ~/.hermes] [--include-bundled] [--overwrite]`.
 
+## Imports (Share to Burrow)
+
+Share a post (GitHub, Reddit, X, Instagram, YouTube, TikTok or any page) that mentions a skill, MCP server or connector, or that teaches a practice worth keeping. Burrow reads it, finds what it mentions (or writes a skill from what it teaches), scans each one, says where it fits best and waits for the user. Nothing is installed without the user's decision.
+
+**Pipeline.** `POST /v1/imports` returns `202` with the import and runs it in the background (at most two per user, five minutes each). Stages: `queued → fetching → decoding → extracting → resolving → scanning → recommending → ready`, or `needs_input` / `failed`. Each change is published as `import.updated` on the per-user events stream; clients that can't hold a stream poll `GET /v1/imports/{id}`.
+- **Fetch.** Site adapters read the post text, top comments and links: the GitHub API (`GITHUB_TOKEN` raises the rate limit), Reddit `.json`, oEmbed for X, YouTube and TikTok, and Open Graph tags elsewhere. When a site blocks reading, public mirrors are tried (`HARNESS_IMPORT_MIRRORS`, `site=host,host;…`). If nothing can be read the import stops at `needs_input` with `needs: "screenshot" | "paste_text"`.
+- **Media.** Screenshots go to the vision model when `HARNESS_VISION_MODEL` is set. Videos, frames, OCR and speech to text run in the user's sandbox (`deploy/proxmox/provision-import-tools.sh` installs the tools); without one, the post text is used and a note says so. Instagram reels list only a cover image, so the reel itself is handed to `yt-dlp` (through the sandbox's egress proxy, two attempts); its speech and on-screen text then feed extraction and skill writing, and a note says the video was read.
+- **Extract and resolve.** Links, `npx`/`uvx`/`pip`/`npm` commands and registry URLs are found by pattern; a model may add names, but a GitHub, npm or PyPI mention only counts when the text really contains it. The post is passed to the model as untrusted data. Each mention resolves to a pinned source: a GitHub commit (skills from `SKILL.md` folders, MCP servers from their manifests), an npm or PyPI package, the hosted connector catalog, the skills catalog, or the MCP registry.
+- **Write a skill.** When nothing installable (skill, MCP server or connector) was found, a model reads the post as untrusted text and, if it teaches a reusable rule, method or set of principles, writes a `SKILL.md` from it (the local model first, then the user's own Claude or Codex sign-in, as for extraction). The candidate has `kind: "skill"` and `source: {registry: "generated", generated: true, description, preview}`, where `preview` is the full `SKILL.md`; clients show it before it can be added. It is scanned and approved like any imported skill. A post that teaches nothing ends `ready` with no candidates.
+- **Scan.** The skill threat scanner runs over every fetched file, plus checks for install hooks, piped shell installs and large encoded blobs. Verdicts: `clean`, `warn`, `block`.
+- **Recommend.** Each candidate is scored against the user's projects (name, instructions and pinned knowledge), with embeddings when the server has an embedding model and keywords otherwise, and gets a target (`project`, `library`, `mcp`, `connector` or `none`) plus a one-line reason. `library` means every project: the skill or server is added with no project restriction. Clients label it **All projects**.
+
+**Deciding.** `stage` turns a candidate into a pending learned card (origin `import`, always held for approval) that is approved, rejected or undone with the usual `/v1/learning/cards/{id}/…` routes. `accept` is the one-tap path: stage and approve together, only for a `clean` candidate (`409` otherwise). `block` candidates can't be staged. A skill can also take target `later` (Save for later): it is installed with `state: "archived"` and no project scope, so no chat uses it until it is restored, and the candidate ends `saved` instead of `approved`. After the fact: `POST …/candidates/{cid}/later` archives an `approved` skill (→ `saved`), `POST …/use` turns a `saved` skill back on (→ `approved`; app only, `403` from the CLI), and `POST …/restore` brings a `dismissed` candidate back to `found`. Each returns `{candidate, card: null}` and `409` from any other state. Imported MCP servers are added switched off and untrusted, and skills never overwrite an existing skill of the same name.
+
+| Method | Path | Body / query | Returns |
+|---|---|---|---|
+| POST | `/v1/imports` | `{url?, text?, media_ids?, project_id?}` (at least one; `text` ≤ 20 000 chars) | `202` import, or `200` with the running import for the same URL |
+| GET | `/v1/imports` | | `{data: [{id, url, status, stage_note, needs, error, title, candidates, waiting, created_at, updated_at}]}` (latest 50) |
+| GET | `/v1/imports/{id}` | | import with `decoded {title, text, comments, via, notes}` and `candidates` |
+| DELETE | `/v1/imports/{id}` | | `204` |
+| POST | `/v1/imports/{id}/input` | `{text?, media_ids?}` | `202` import (resumes a `needs_input` import) |
+| POST | `/v1/imports/{id}/retry` | — | `202` import (runs a `failed` import again with the same link, text and files; `400` otherwise). Imports fail with a clear error when the AI model is unreachable and the post has no links, instead of reporting nothing found |
+| POST | `/v1/imports/media` | raw body; `Content-Type` image/png, jpeg, webp, heic, gif (≤ 15 MB) or video/mp4, quicktime, webm, audio/mpeg, mp4, wav (≤ 200 MB) | `201 {media_id}` |
+| POST | `/v1/imports/{id}/candidates/{cid}/stage` | `{target: "library"\|"project"\|"later"\|"mcp"\|"connector", project_id?}` | `{candidate, card}` |
+| POST | `/v1/imports/{id}/candidates/{cid}/accept` | same as stage | `{candidate, card}` |
+| POST | `/v1/imports/{id}/candidates/{cid}/dismiss` | | `{candidate, card: null}` |
+
+A candidate is `{id, kind: skill|mcp|connector|repo|npm|pypi|unknown, name, source, evidence, scan {verdict, flags, notes, files, files_scanned}, recommendation {target, project_id, project_name, reason, score, alternatives}, state: found|unresolved|installed|staged|approved|saved|rejected|dismissed, card_id, target}`.
+
+**Clients.** Web: New → Add from a post, Settings → Imports, and an offer when a link is pasted into the composer. CLI: `burrow import <url|-> [--file F]… [--project P] [--no-wait]`, `burrow import list|show <id>|stage <id> <candidate> [--to all|project:<name>|later|mcp]|dismiss|restore|later <id> <candidate>` (`--to library` still works as an alias for `all`; `show` prints a written skill in full); the CLI can stage but never approve. iOS: the **Send to Burrow** share extension, Library → Imports, and `burrow://import/<id>`.
+
 ## Advisor
 
-The advisor is an **opt-in, read-only second opinion**: the user picks one of the models the server has discovered, then asks it to review a specific assistant reply. Everything is per user (Postgres RLS).
+The advisor is an **opt-in, read-only second opinion**: the user lists up to three advisors in order, then asks for a review of a specific assistant reply. An advisor is one of the models the server has discovered, or the user's own signed-in Claude or Codex (`claude`, `codex`, optionally `claude:<model>`), which runs in their workspace in consult mode (no tools, one turn). Everything is per user (Postgres RLS).
 
 **Rules.**
 - **Off by default.** Nothing runs until the user enables it and chooses a model from `GET /v1/advisor/models` (the engine's discovered models — no server-side default).
-- **No fallback.** If the chosen model is no longer discovered, the request fails with a clear error; it never silently switches models.
-- **Bounded.** One engine call per review, output capped by `max_tokens` (256–8192), at most `max_reviews_per_day` reviews per UTC day (1–200), and one review in flight per user. Input is clipped (3,000 chars of the user's request, 8,000 chars of the reply).
+- **Only listed advisors, never silently.** A review tries the advisors in order and stops at the first answer. Only advisors the user listed are used, and the review's `attempts` records each one tried with its error, so a fallback is always visible. An engine model that is no longer discovered is skipped; when no listed advisor can run at all, the request fails and nothing is stored.
+- **Bounded.** At most one call per listed advisor, output capped by `max_tokens` (256–8192), at most `max_reviews_per_day` reviews per UTC day (1–200), and one review in flight per user. Input is clipped (3,000 chars of the user's request, 8,000 chars of the reply).
 - **Foreground first.** The engine call runs at the lowest priority, waits while chats are active, and starts over when preempted (120 s deadline). Advice never delays a chat.
 - **Read-only.** Advice is shown labeled with the model that wrote it, tied to the exact message/run revision in `reviewed`. It cannot run tools, change the conversation, or write memory.
 - A failed engine call is stored as a `failed` review with the reason; configuration problems (off, no model, model gone, daily cap, another review in flight) fail the request and store nothing.
@@ -465,17 +508,17 @@ The advisor is an **opt-in, read-only second opinion**: the user picks one of th
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
 | GET | `/v1/advisor/settings` | | `advisor_settings` |
-| PATCH | `/v1/advisor/settings` | `{enabled?, model?, max_tokens?, max_reviews_per_day?}`; `model: null` clears the choice, omission keeps it | `advisor_settings`; 400 when the model is not a discovered model |
-| GET | `/v1/advisor/models` | | `{data: [model_id], current: string\|null, enabled}` — the engine's discovered models plus the current choice |
+| PATCH | `/v1/advisor/settings` | `{enabled?, models?, model?, max_tokens?, max_reviews_per_day?}`; `models` is the ordered list (0–3 distinct entries; `[]` clears it); the older `model` sets a one-entry list, `null` clears it | `advisor_settings`; 400 when an engine model is not discovered, an entry repeats, or more than 3 are given |
+| GET | `/v1/advisor/models` | | `{data: [model_id], agents: [{id, name}], current: string\|null, chain: [string], enabled, engine_error: string\|null}` — the engine's discovered models, the account advisors this user can run (`claude`, `codex`; empty without a workspace), and the current list. An engine outage returns empty `data` with `engine_error` instead of failing |
 | POST | `/v1/advisor/reviews` | `{message_id}` | 201 `advisor_review`; 400 off/no model, 404 message not found, 409 model unavailable or a review already in flight, 429 daily cap reached |
 | GET | `/v1/advisor/reviews` | `?message_id=&conversation_id=&limit=` (1–200, default 50) | `{data: [advisor_review]}`, newest first |
 | GET | `/v1/advisor/reviews/{id}` | | `advisor_review`; 404 when it belongs to someone else |
 
 ### Shapes
 
-- **`advisor_settings`:** `{enabled, model: string|null, max_tokens, max_reviews_per_day, updated_at}`.
-- **`advisor_review`:** `{id, conversation_id, message_id, run_id|null, model, status: "done"|"failed", advice, error|null, reviewed, bounds, created_at}`.
-  - `model` is the exact model that wrote the advice — show it next to the advice.
+- **`advisor_settings`:** `{enabled, model: string|null, models: [string], max_tokens, max_reviews_per_day, updated_at}`. `model` is the first entry of `models`.
+- **`advisor_review`:** `{id, conversation_id, message_id, run_id|null, model, attempts: [{model, ok, error?}], status: "done"|"failed", advice, error|null, reviewed, bounds, created_at}`. `attempts` lists every advisor tried, in order.
+  - `model` is the exact advisor that wrote the advice — show it next to the advice, with any earlier failures from `attempts`.
   - `reviewed` pins the revision: `{message_id, message_created_at, message_status, message_model, conversation_id, run_id|null, run_status|null}`.
   - `bounds` records the limits the review ran under: `{max_output_tokens, max_input_chars, max_reviews_per_day, engine_calls}`.
   - On `failed`, `advice` is empty and `error` says why.
@@ -569,7 +612,7 @@ A **job** is a prompt that runs on a schedule as a normal agent run: the user's 
 - `schedule_run` = `{id, schedule_id, run_id|null, conversation_id|null, trigger: "schedule"|"manual", status: "running"|"done"|"failed"|"cancelled"|"skipped", error|null, tokens, steps, seconds, started_at, ended_at|null}`.
   - If a job is still running when its next occurrence comes due, that occurrence is recorded as `skipped`.
   - After three failures in a row, the server adds an inbox notice, at most once every 6 hours.
-- `inbox_item` = `{id, kind: "job_result"|"job_failed"|"notice", title, body, conversation_id|null, run_id|null, schedule_id|null, read_at|null, created_at}`.
+- `inbox_item` = `{id, kind: "job_result"|"job_failed"|"notice"|"ship_update"|"import_ready", title, body, conversation_id|null, run_id|null, schedule_id|null, import_id|null, read_at|null, created_at}`. An import that ends (ready, needs input or failed) delivers one `import_ready` item with a push; its `import_id` opens the import, and the push payload carries `import_id` too.
 - `device` = `{id, platform, token: "abcd1234…" (shortened), environment, bundle_id, label, created_at, last_seen_at, disabled_at|null, last_error|null}`.
   - The server disables a device when APNs answers 410, `BadDeviceToken` or `DeviceTokenNotForTopic`.
 - `child_run` = `{id, conversation_id, assistant_message_id, status, error|null, started_at, ended_at|null, title|null, content}`.
@@ -808,10 +851,12 @@ burrow knowledge search KB_UUID --query TEXT [--limit 1..50]
 
 **Attaching to messages.** `POST /v1/conversations/{id}/messages` and `POST /v1/messages/{id}/edit` accept `attachments: [{type: "file"|"knowledge", id}]` (at most 20; each must be visible to the sender, else 400). They are stored on the user message as `attachments: [{type, id, name}]` (a new field of `message`). An edit without `attachments` keeps the original message's. Everything attached anywhere on the branch stays readable in later turns and regenerations.
 
-Before the first engine call the run reads the attachments (waiting up to 3 minutes for files still `processing`). If their text totals at most `HARNESS_RAG_FULL_CONTEXT_CHARS` (24000) characters it is given to the model whole; otherwise the `HARNESS_RAG_TOP_K` (8) best chunks are, chosen by hybrid search (pgvector cosine + Postgres full-text, fused by reciprocal rank). The excerpts are numbered and the model is asked to cite them inline as `[1]`, `[2]`. When the user has attachments or any knowledge base, the agent also gets two tools:
+Before the first engine call the run reads the attachments (waiting up to 3 minutes for files still `processing`). If their text totals at most `HARNESS_RAG_FULL_CONTEXT_CHARS` (24000) characters it is given to the model whole; otherwise the `HARNESS_RAG_TOP_K` (8) best chunks are, chosen by hybrid search (pgvector cosine + Postgres full-text, fused by reciprocal rank). The excerpts are numbered and the model is asked to cite them inline as `[1]`, `[2]`. When the chat has attachments or knowledge pinned to it or its project, the agent also gets two tools:
 
-* `kb_search {query, knowledge_id?}`: hybrid search over this chat's attachments and every base the user can see (or only `knowledge_id`).
-* `read_document {file_id, page?, offset?}`: the extracted text of one document, 12000 characters at a time. (It is not called `read_file` because the sandbox already has a `read_file` tool.)
+* `kb_search {query, knowledge_id?}`: hybrid search over this branch's attachments and knowledge pinned to the chat or its project. `knowledge_id` may narrow the search to a base already in that scope; it cannot add another base.
+* `read_document {file_id, page?, offset?}`: the extracted text of one document in the same scope, 12000 characters at a time. An id from another project does not grant access. (It is not called `read_file` because the sandbox already has a `read_file` tool.)
+
+Owning a knowledge base or receiving a share does not automatically add it to a chat. Attach or pin it explicitly. The final model round disables tool calling and requests an answer from the available context. Empty answers, provider stream errors and attempts to continue calling tools on that round fail visibly instead of completing an empty message.
 
 Retrieval setup obeys Stop and the run's existing wall-time budget, including while waiting for ingestion. Injected attachment context is an external learning source, including filenames, image notices and extraction-error notes even when no citation is produced. This taint is persisted on the conversation before inference; document-derived memory and skill changes require approval. `kb_search` and `read_document` persist the same boundary before the next model call. Private spans in any injected document text or metadata persist the private-context flag, disabling learned writes and unattended review on later turns as well. Failure to persist a document boundary ends the run before further inference. Explicit clean-user learning retains its existing behavior.
 
@@ -848,6 +893,7 @@ Who gets in: an account is found by Google `sub` first, then by verified email (
 | POST | `/v1/auth/token` | `{grant_type, code, code_verifier, redirect_uri}` | `{token, session_id, user}` |
 | DELETE | `/v1/me/google` | | 204; unlinks Google (only if the account has a password) |
 | GET/PUT | `/v1/admin/settings/auth` | `{google_allowed_domains: [..], google_allowed_emails: [..], google_signup: "invite"\|"pending"\|"user"}` | the settings (admin) |
+| GET/PUT | `/v1/admin/settings/models` | `{models: [{id, name?, group?}]}`, at most 200; ids are trimmed and de-duplicated, names and groups at most 80 characters; `[]` returns to the automatic list | the list (admin) |
 
 `user` also carries `placeholder` (imported, not yet claimed), `google_linked` and `avatar_url`.
 
@@ -930,6 +976,81 @@ POST /v1/admin/users  {"email": "sam@example.com", "name": "Sam"}
 CLI equivalents (signed in as an admin): `burrow user list [--search Q]`, `user add EMAIL --name NAME [--role admin] [--password P] [--no-force-change]`, `user set-role EMAIL ROLE`, `user reset-password EMAIL [--password P]`, `user disable|enable EMAIL`, `user rm EMAIL [--yes]`; everyone: `burrow passwd`.
 
 Account demotion, disable and deletion serialize their last-active-admin checks with the mutation, including self-deletion. A waiting admin mutation rechecks the actor's current role and disabled state. Disabling or moving an account to `pending` revokes sessions, cancels its current runs and approvals, and closes remote agent streams. Both self-deletion and admin deletion close remote streams and remove the account's RAG blobs after the database deletion. Sandbox deletion still completes before the account row is removed.
+
+## App feedback
+
+Anyone signed in can send feedback about the app; admins read and triage everyone's. The web app's Feedback button can attach a selected section of the page (CSS selector, visible text, a sanitised outerHTML snippet and its bounding rect); iOS attaches a native screenshot. Pictures are image files the author uploaded first with `POST /v1/files` (`kind` must be `image`, and they must be the author's own). Authors see only their own rows (RLS); the admin endpoints read and update every row in a system transaction after the admin check.
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/v1/feedback` | `{message, page?, client?: "web"\|"ios"\|"cli", app_version?, viewport?: {width, height, dpr…}, section?: {selector, text?, html?, rect?: {x, y, width, height…}}, image_ids?: [file id]}` | 201 feedback. 400 empty or too long, bad client, a picture that is not one of your images |
+| GET | `/v1/feedback/mine?limit=100` | | `{data: [feedback]}` newest first, with the admin's `status` and `admin_note` |
+| GET | `/v1/admin/feedback?status=new\|seen\|resolved\|all&limit=100&before=` | | `{data: [feedback + author], counts: {new, seen, resolved}, next_before}` newest first; `limit` ≤ 500 |
+| GET | `/v1/admin/feedback/{id}` | | feedback + `author` |
+| PATCH | `/v1/admin/feedback/{id}` | `{status?: "new"\|"seen"\|"resolved", admin_note?}` | feedback + `author`. 400 when neither is given |
+| GET | `/v1/admin/feedback/{id}/images/{file_id}` | | the picture's bytes (only pictures listed on that feedback), served like `/v1/files/{id}/content` |
+
+Feedback: `{id, created_at, updated_at, message, page, client, app_version, viewport, section: {selector, text, html, rect} | null, image_ids, images: [{id, name, mime, size_bytes, missing, url}], status, admin_note}`; admin responses add `author: {id, email, name}`. Each picture's `url` is `/v1/files/{file_id}/content` for the author and `/v1/admin/feedback/{id}/images/{file_id}` for admins; `missing` is true when the author deleted the file.
+
+Limits: `message` 1–8000 characters, `page` 2000, `app_version` 100, `section.selector` 1000, `admin_note` 4000, at most 6 pictures; `viewport` and `section.rect` are objects of at most 8 numbers. `section.text` is whitespace-collapsed and clipped to 2000 characters; `section.html` has `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`, `<noscript>` and `<template>` elements, `on…=` handlers and `javascript:` URLs removed and is clipped to 4000 characters. It is stored and returned as text: clients show it escaped and never render it.
+
+CLI: `burrow feedback send "text" [--page X] [--image FILE]…`, `burrow feedback mine`; admins: `burrow admin feedback list [--status new] [--full] [--save-images DIR] [--json]`, `burrow admin feedback show ID [--save-images DIR]`, `burrow admin feedback set ID [--status resolved] [--note TEXT]`. IDs can be the short id from the list.
+
+## GitHub coding accounts
+
+Web **Settings → GitHub** adds up to ten named accounts per Burrow user. Each sign-in uses GitHub's device authorization page; `gh` keeps the credential inside that user's sandbox, in `/workspace/.burrow/github/<account-id>`. Only the label, public GitHub identity, and project assignment are stored in PostgreSQL. Install the sandbox CLI prerequisites with `deploy/proxmox/provision-github.sh` when building the template or upgrading existing sandboxes.
+
+An owned sandbox project's settings choose its account and optional `owner/repository`. Saving checks repository access and the project's revision. **Clone repository into this project** requires an empty project directory. Saving never changes an existing checkout's remote. New project shell calls, subscription-provider runs, and newly opened terminals receive that account's isolated `GH_CONFIG_DIR`, Git credential helper and GitHub noreply commit identity. Existing terminals must be reopened. The sandbox is the account security boundary; project folders do not isolate credentials from other code run by the same Burrow user.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET / POST | `/v1/github/accounts` | List accounts / add `{label}` |
+| GET / DELETE | `/v1/github/accounts/{id}` | Check connection / remove local sign-in (must first unassign all projects) |
+| POST / DELETE | `/v1/github/accounts/{id}/login` | Begin / cancel device sign-in |
+| GET | `/v1/github/accounts/{id}/repos?page=1` | Accessible repositories, 100 per page |
+| PUT | `/v1/projects/{id}/github` | Save `{account_id,repository,expected_revision}`; null clears selection |
+| POST | `/v1/projects/{id}/github/clone` | Clone saved repository into the empty project folder |
+
+## WhatsApp (linked device)
+
+Phone controls use a temporary Linux input device because WhatsApp registration ignores Android's synthetic `input` commands. The helper exposes only that device inside the target container and removes it before closing it. Do not bind the VM's `/dev/input` into Redroid: that would share controls between phones. The phone daemon needs Python 3 and Redroid's built-in `su` and `uinput` utilities.
+
+Each account can join one WhatsApp number to Burrow as a **linked device**, the multi-device protocol WhatsApp Web uses (not the Business Cloud API). The server speaks it with the Rust crate [`whatsapp-rust`](https://crates.io/crates/whatsapp-rust). Linking is by QR code or by an 8-character pairing code typed on the phone. The device sign-in (Signal keys and identity) is sealed with the server's secrets key (`HARNESS_SECRETS_KEY_FILE`, XChaCha20-Poly1305, bound to the owner) in `whatsapp_accounts` and is never logged or returned. While connected it lives in a working SQLite file under `HARNESS_WHATSAPP_DIR` (default: the OS temp dir + `burrow-whatsapp`), which is snapshotted back into the sealed column after pairing, every few seconds while it changes, and on shutdown, and deleted when the connection ends. Tables `whatsapp_accounts`, `whatsapp_owner_numbers` and `whatsapp_messages` are under RLS (`owner_id` = the signed-in user).
+
+One connection per linked account starts at boot and reconnects with backoff (5 s doubling to 5 min). `status`: `unlinked`, `pairing`, `connected`, `disconnected` (linked, reconnecting), `logged_out` (WhatsApp removed the device; link again). Changes are published on the event stream as `whatsapp.updated`.
+
+**Who may give instructions.** Only the account's *owner numbers* that were verified with a 6-digit code (sent from the linked number; the owner replies with it on WhatsApp or enters it in the app; 15 minutes, 5 tries). Messages from any other number, groups, broadcasts and the linked number's own messages are dropped before anything is stored: they never reach a prompt and are never answered. At most 3 owner numbers.
+
+**Outbound.** Inbox notifications of kinds `job_result`, `job_failed`, `notice`, `ship_update`, `import_ready`, `skill_suggestion` are copied to verified numbers (master switch `notify` plus a per-kind switch, all on by default). Replies to chats started from WhatsApp are sent back when `replies` is on. Every send is throttled per account: at least `HARNESS_WHATSAPP_MIN_GAP_MS` (default 1500) between messages and at most `HARNESS_WHATSAPP_MAX_PER_HOUR` (default 120) an hour; over the cap, notifications are skipped. Long replies are split into parts of about 3000 characters (at most 5, then "continues in Burrow" with a link when `HARNESS_PUBLIC_URL` is set). Markdown headings and `**bold**` become WhatsApp `*bold*`; replies that made an artifact add a note to open it in Burrow.
+
+**Inbound from a verified number.**
+- Plain text goes to the *current chat* as a normal chat run with the default model (the first one creates a chat titled "WhatsApp"). Quoting (replying to) a message Burrow sent routes to the chat that message came from and makes it current.
+- `/projects` lists projects. `/chats [project]` lists recent chats (numbered). `/use <n or name>` makes a chat (or a project's latest chat) current. `/new [project] text` starts a new chat, optionally in a project. `/status` shows the current chat and any running reply. `/help` lists commands.
+- A message while a reply is still running is refused with a note to wait. Voice notes and pictures get a short "not supported yet" answer (there is no transcription); other media get "Burrow reads text messages only."
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/v1/whatsapp` | | status (below) |
+| POST | `/v1/whatsapp/link` | `{phone?}` | status with `pairing`. With `phone` (country code, digits; `+`, spaces and dashes allowed) `pairing.code` is the 8-character code; without it `pairing.qr` is the text to draw as a QR (it changes every ~20 s: poll `GET` every 2 s while `status` is `pairing`). 400 no secrets key or bad number; 409 a number is already linked |
+| POST | `/v1/whatsapp/unlink` | | status. Logs the device out of WhatsApp (when connected), forgets the sealed sign-in, cancels a pairing |
+| PATCH | `/v1/whatsapp/settings` | `{notify?, replies?, kinds?: {kind: bool}}` | status. `kinds` merges; 400 unknown kind |
+| POST | `/v1/whatsapp/test` | | `{sent}`. 409 not connected; 400 no verified number |
+| POST | `/v1/whatsapp/owners` | `{number}` | 201 `{id, number, verified: false, code_expires_at}` and sends the code. 400 bad number, the linked number itself, more than 3; 409 not connected or already verified |
+| POST | `/v1/whatsapp/owners/{id}/verify` | `{code}` | status. 400 wrong or expired code; 429 after 5 wrong tries (send a new code) |
+| POST | `/v1/whatsapp/owners/{id}/resend` | | 204, a new code is sent. 409 not connected or already verified |
+| DELETE | `/v1/whatsapp/owners/{id}` | | 204 |
+| GET | `/v1/whatsapp/phone` | | `{available, phone}`; `phone` is null until set up, else `{id, state, booted, whatsapp_installed, preparing, width, height, error}` (`state` is Docker's: `running` when awake) |
+| POST | `/v1/whatsapp/phone` | | `{available, phone}`. Creates the account's phone if needed and wakes it; it boots and installs WhatsApp in the background (poll `GET` until `whatsapp_installed` and not `preparing`). 409 all phones in use; 415 phones not configured |
+| POST | `/v1/whatsapp/phone/stop` | | 204, the phone sleeps |
+| DELETE | `/v1/whatsapp/phone` | | 204. Deletes the phone and its data (the WhatsApp registration on it) |
+| GET | `/v1/whatsapp/phone/screen` | | `image/png` of the phone's screen. 409 still starting |
+| POST | `/v1/whatsapp/phone/input` | `{kind: "tap", x, y}` \| `{kind: "swipe", x1, y1, x2, y2, ms?}` \| `{kind: "text", text}` \| `{kind: "key", key: back\|home\|enter\|delete\|app_switch}` | 204. Coordinates are phone pixels (≤4000); text is 1–200 characters of `A–Z a–z 0–9`, space and `+ - . @ _ , : /` |
+
+Status: `{available, status, live, linked_number: "+…" | null, linked_at, last_connected_at, last_error, pairing: {qr, qr_expires_at, code, phone, error, started_at} | null, owners: [{id, number, verified, verified_at, code_expires_at, created_at}], settings: {notify, kinds: {job_result, job_failed, notice, ship_update, import_ready, skill_suggestion}, replies}, current_chat: {id, title} | null}`. `available` is false when the server has no secrets key.
+
+**Burrow phones.** When `HARNESS_PHONES_URL` and `HARNESS_PHONES_TOKEN_FILE` are set, status has `phone_available: true` and each account can have one Android phone run by `burrow-phoned` (crate `harness-phoned`) on a phones VM: a redroid container with the official WhatsApp APK, so a person without a spare phone registers their dedicated number on it through Burrow (screenshots plus taps and typing; they type the SMS code themselves) and then links Burrow to it by pairing code. `burrow-phoned` accepts only the bearer token and the VM firewall admits only the Burrow server; it runs fixed `docker`/`adb` commands, and typed text is limited to characters that need no shell quoting on the phone. `whatsapp_phones` (RLS) records `last_used_at`/`last_woken_at`: a phone sleeps after 30 minutes without use once the number is linked (2 hours while setting up), and is woken when it has been asleep 6 days, because WhatsApp drops linked devices whose phone stays offline about 14 days. Setup of the VM: `deploy/phones/setup.sh`.
+
+Clients: web **Settings → WhatsApp** (QR drawn in the browser by `web/qr.js`), iOS **Settings → WhatsApp** (QR via Core Image), CLI `burrow whatsapp status | link [--code PHONE] [--no-wait] | unlink | owner add NUMBER | owner verify NUMBER CODE | owner resend NUMBER | owner remove NUMBER | settings [--notify on|off] [--replies on|off] [--kind KIND=on|off]… | test | phone status|setup|sleep|delete [--yes]|screen -o PNG|tap X Y|swipe X1 Y1 X2 Y2|type TEXT|key KEY` (the QR is drawn in the terminal; owners can be named by number or id).
 
 ## OpenWebUI import (CLI)
 
@@ -1100,8 +1221,9 @@ Project goals: `burrow plan list --project PROJECT_ID` lists one project; withou
 
 ### Provider delegation and comparison evidence
 
-- `delegate_agent` model/MCP tool: `{role?: "consultant"|"planner"|"coder"|"reviewer"|"qa", provider?: "claude"|"codex"|"deepseek", prompt: string, mode?: "consult"|"work"}`.
-  The provider id `deepseek` means the server's local model, whatever model the engine runs. A `role` uses the chain configured in `HARNESS_DELEGATE_ROLES` and always ends with the local model.
+- `delegate_agent` model/MCP tool: `{role?: <one of the user's role names>, provider?: "claude"|"codex"|"deepseek", prompt: string, mode?: "consult"|"work"}`.
+  The tool's `role` enum and description list the user's own roles (see "Cloud API connections and roles"). A role tries its models in order (first answers, the rest are backups) with its own instructions, and the answer starts with `[<role> answered by <model>]`. `mode` defaults to the role's mode (work only in a project chat). `provider` is offered only in chats with a workspace; `deepseek` means the server's local model. Chats without a workspace still get the tool when the user has roles; Claude/Codex entries are then skipped with a reason.
+  When the user's latest message @mentions a role (`@advisor …`), the run adds a note telling the model to ask that role.
   Consultation returns text; work mode edits and tests the current owner-controlled VM project.
   Input is capped at 48 KB (24 KB for a local coding worker); workers cannot delegate again.
 - `POST /v1/provider-bridge/completions`: `{prompt: string}` with a separate `hpb_` bearer capability;
@@ -1116,7 +1238,7 @@ Project goals: `burrow plan list --project PROJECT_ID` lists one project; withou
 
 ### Custom instructions
 
-`GET /v1/me/instructions` returns `{instructions, max_chars}`. `PUT` the same path with `{instructions}` replaces them (trimmed, at most 8000 characters, `""` clears). They are added as a system message to every chat reply and to every automation run.
+`GET /v1/me/instructions` returns `{instructions, max_chars, new_project_documents, standard_documents}`. `PUT` the same path with `{instructions?, new_project_documents?}` changes the fields sent: `instructions` replaces them (trimmed, at most 8000 characters, `""` clears); `new_project_documents` (`standard` or `off`) is the document set a new project starts with. `standard_documents` lists Burrow's standard set as `[{path, purpose}]`. They are added as a system message to every chat reply and to every automation run.
 
 Projects carry `instructions` too. Read them on `GET /v1/projects/{id}` and change them with `PATCH /v1/projects/{id}` `{expected_revision, instructions}` (owner only, at most 8000 characters). In a project chat the user's instructions come first, then the project's. Shared-project members do not receive the owner's personal instructions; their replies use their own.
 
@@ -1138,15 +1260,49 @@ Projects carry `instructions` too. Read them on `GET /v1/projects/{id}` and chan
 
 `GET /v1/projects/{id}/integrations` returns `{skills:[{id,name,category,description,scope}], connectors:[{id,name,transport,global,tool_count,last_error,scope}]}` where `scope` is `project` (assigned to this project) or `all`.
 
-### Claude Code and Codex sign-in
+### Subscriptions: Claude, Codex and Kimi sign-in
 
 These run the provider's own CLI login inside the caller's workspace runtime (needs the runtime to be enabled for the account). The provider's website completes the sign-in; Burrow never receives the password.
 
-- `GET /v1/providers` → `{data:[status]}`; `GET /v1/providers/{claude|codex}` → status.
-- `POST /v1/providers/{p}/login` starts a sign-in and waits up to 8 seconds for its link.
+`{p}` is a subscription (`claude`, `codex`, `kimi`) for the main account, or `{provider}.{label}` (`claude.work`) for a named one. Each named account keeps its sign-in in its own folder in the workspace (`~/.local/state/harness/accounts/{provider}/{label}`, passed as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `KIMI_CODE_HOME`). Labels are 1–20 of `a-z0-9_`, starting with a letter; `main` is reserved; at most 5 named accounts per subscription.
+
+- `GET /v1/providers` → `{data:[status]}`, the main account of each subscription followed by its named accounts; `GET /v1/providers/{p}` → status.
+- `POST /v1/providers/{provider}/accounts` `{label}` adds a named account (409 if it exists) → its status; sign in to it next.
+- `DELETE /v1/providers/{provider}.{label}` signs the account out, deletes its folder and removes it → `{deleted:true}`. The main account can be signed out, not removed.
+- `POST /v1/providers/kimi/install` installs the Kimi Code CLI (`@moonshot-ai/kimi-code` with `node@22`, from npm) into the workspace → status. Only subscriptions with `installable:true` accept it.
+- `POST /v1/providers/{p}/login` starts a sign-in and waits up to 8 seconds for its link. Kimi uses a device code: open the link, approve, nothing to paste back.
 - `POST /v1/providers/{p}/login/input` `{text}` types one line (for a code from the website) or `{key: enter|up|down|escape}`.
 - `DELETE /v1/providers/{p}/login` cancels; `POST /v1/providers/{p}/logout` signs out.
 
-Status: `{provider, installed, version, signed_in, detail, login:{active, screen, urls, code}}`. `screen` is the cleaned sign-in terminal text.
+Status: `{provider, id, account, name, plan, installable, installed, version, signed_in, detail, login:{active, screen, urls, code}}`. `id` is the `{p}` to use in calls; `account` is `main` or the label; `screen` is the cleaned sign-in terminal text.
 
-CLI: `burrow instructions get|set|clear [--project ID]`, `burrow pin list|add|remove --chat ID|--project ID`, `burrow codebase show|scan|integrations PROJECT`, `burrow provider status|login|input|cancel|logout`, `burrow ls --active --project ID|none`.
+**Model ids.** `<provider>[.<account>][:<model>][@effort]`, for example `claude:claude-opus-5-5@high`, `claude.work:claude-opus-5-5`, `codex.personal`, `kimi`. Without an account Burrow tries the main account and then each named account in turn, moving on only when an account hits a usage limit or is signed out. With an account it uses only that one (`.main` is the same as none). `GET /v1/models` lists a group per subscription ("Claude (any of your accounts)") and one per named account ("Claude · work"), each entry with `subscription_account`. Roles reject an account that doesn't exist. Kimi has no effort levels and no model choice yet (`kimi` runs its default model), and answers without Burrow's tools.
+
+CLI: `burrow instructions get|set|clear [--project ID]`, `burrow pin list|add|remove --chat ID|--project ID`, `burrow codebase show|scan|integrations PROJECT`, `burrow provider status|login|input|cancel|logout [claude|codex|kimi|claude.work]`, `burrow provider add-account claude work`, `burrow provider remove-account claude.work`, `burrow provider install kimi`, `burrow ls --active --project ID|none`.
+
+
+### Cloud API connections and roles
+
+**Cloud API connections** are a user's own OpenAI-compatible services. The API key is sealed with the server's secrets key (`HARNESS_SECRETS_KEY_FILE`; owner and connection id bound as associated data) and is never returned, only a `key_hint` like `…abcd`.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/api-connections` | | `{enabled, keys_supported, presets: [{id, name, base_url}], connections: [Connection]}`. Presets: `openrouter`, `openai`, `anthropic`, `google`, `groq`, `custom`. `enabled` is the admin switch; `keys_supported` is false without a secrets key |
+| POST | `/v1/api-connections` | `{name?, preset, base_url?, api_key, models?}` | `Connection` `{id, slug, name, preset, base_url, key_hint, models, updated_at}`. `base_url` defaults to the preset's; `custom` needs one. Up to 20 connections, 100 kept models each |
+| PATCH | `/v1/api-connections/{id}` | any of `{name, base_url, api_key, models}` | `Connection`. `api_key` replaces the key |
+| DELETE | `/v1/api-connections/{id}` | | `{deleted, roles_using, warnings}`: roles still listing its models (they're skipped until changed) |
+| POST | `/v1/api-connections/{id}/models` | | `{models, kept}`: what the service's `GET /models` lists (up to 3000 ids) |
+| GET/PUT | `/v1/admin/settings/cloud-apis` | `{enabled}` | admin only; default `{enabled: true}`. Off hides cloud models and refuses new connections and calls |
+
+Address rules: non-admins may only use `https://` public hosts. The host is resolved, every address must be public (no loopback, private, link-local, CGNAT, ULA or mapped private addresses), the client is pinned to the checked address and never follows redirects. Admins may also use `http://` and private addresses (a LAN inference box). Addresses can't carry credentials, a query or a fragment. The `anthropic` preset also sends `x-api-key` and `anthropic-version`.
+
+**Roles** are names a user picks for a job, each with an ordered list of 1–4 models (the first answers, the rest are backups).
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/v1/roles` | | `{roles: [Role], warnings}`. The first call writes the starting roles (consultant, planner, coder, reviewer, qa from `HARNESS_DELEGATE_ROLES` or the local model, plus `advisor` from the user's Review advisor list); deleting them all doesn't bring them back |
+| POST | `/v1/roles` | `{name, description?, instructions?, models, mode?}` | `{role, warnings}`. `409` for a taken name. Up to 30 roles |
+| PATCH | `/v1/roles/{id}` | any of `{name, description, instructions, models, mode, position}` | `{role, warnings}` |
+| DELETE | `/v1/roles/{id}` | | `{deleted, warnings}` |
+
+`Role`: `{id, name, description, instructions, models, mode, position, updated_at}`. `name` matches `^[a-z][a-z0-9_-]{0,31}$`; `description` ≤ 200 characters; `instructions` ≤ 4000 (added to the role's system prompt, or ahead of the task for Claude/Codex); `mode` is `consult` or `work`. A model entry is `current` (resolved to the calling chat’s selected model at invocation time, including its effort), `local` (the engine's default model), an engine model id, `claude`/`codex`/`claude:<model>`/`codex:<model>` with optional `@effort`, or `api:<slug>/<model>` with optional `@low|medium|high` (the connection must exist and keep that model). Cloud and engine models in `work` mode run as tracked, project-scoped subagents with role instructions, cancellation, accounting and the configured subagent limits; a failed attempt advances to the next model. `current` in the advisor role uses the reviewed reply’s model. `warnings` name custom or project instructions that still mention a role the user renamed or deleted (`@name` or "name role"); other `@words` such as `@ts-ignore` are ignored. Retired names are remembered (up to 50) so the warning stays until the instructions are fixed or a role takes the name again. The role named `advisor` is also the Review button's advisor list: changing either changes both (`/v1/advisor/settings` `models` may now hold up to 4 entries of any of these kinds, and `/v1/advisor/models` `agents` lists cloud models too).

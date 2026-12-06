@@ -35,6 +35,8 @@ pub struct ToolOutput {
 
 pub fn definitions(cfg: &Config, sandbox: bool) -> Value {
     let mut defs = crate::artifact_tools::definitions();
+    defs.push(crate::user_questions::definition());
+    defs.push(crate::task_status::definition());
     if cfg.searxng_url.is_some() {
         defs.push(json!({
             "type": "function",
@@ -135,7 +137,11 @@ pub async fn run(ctx: &ToolCtx<'_>, name: &str, args: &str) -> anyhow::Result<To
         let sb = ctx.sandboxes.context("sandboxes are not available on this server")?;
         let h = sb.ensure(ctx.owner).await?;
         let root=ctx.project.map(|p|p.context.workspace_root.as_str());
-        let result=sandbox_tool(&h, name, &args, &ctx.env,root).await?;
+        let mut env=ctx.env.clone();
+        if let Some(project)=ctx.project {
+            if name=="run_shell" {env.extend(crate::github::environment(project.pool,ctx.owner,project.context.github_account_id).await?);}
+        }
+        let result=sandbox_tool(&h, name, &args, &env,root).await?;
         if let Some(project)=ctx.project {project.finish(ctx.owner,name,&args,&result.text).await?;}
         return Ok(result);
     }
@@ -317,8 +323,19 @@ async fn resolve_public(url: &reqwest::Url) -> anyhow::Result<SocketAddr> {
     Ok(addrs[0])
 }
 
-async fn fetch_url(raw: &str) -> anyhow::Result<ToolOutput> {
+/// One fetched response (after redirects), for callers that parse it themselves.
+pub(crate) struct Fetched {
+    pub status: reqwest::StatusCode,
+    pub ctype: String,
+    pub body: Vec<u8>,
+    pub url: reqwest::Url,
+}
+
+/// GET a public URL: every hop is resolved and checked against private ranges,
+/// credentials in URLs are refused, and the body is capped at `max` bytes.
+pub(crate) async fn fetch_bytes(raw: &str, max: usize, headers: &[(&str, String)]) -> anyhow::Result<Fetched> {
     let mut url = reqwest::Url::parse(raw).context("not a valid URL")?;
+    let first_origin = url.origin();
     for _ in 0..=MAX_REDIRECTS {
         if url.scheme() != "http" && url.scheme() != "https" {
             bail!("only http and https URLs can be fetched");
@@ -334,7 +351,16 @@ async fn fetch_url(raw: &str) -> anyhow::Result<ToolOutput> {
             .timeout(Duration::from_secs(20))
             .user_agent("harness-fetch/0.1")
             .build()?;
-        let resp = client.get(url.clone()).send().await?;
+        let mut req = client.get(url.clone());
+        // Credentials go only to the origin they were meant for, never to a redirect target.
+        let same_origin = url.origin() == first_origin;
+        for (k, v) in headers {
+            if !same_origin && is_credential_header(k) {
+                continue;
+            }
+            req = req.header(*k, v);
+        }
+        let resp = req.send().await?;
         if resp.status().is_redirection() {
             let loc = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).context("redirect without location")?;
             url = url.join(loc).context("bad redirect location")?;
@@ -342,27 +368,36 @@ async fn fetch_url(raw: &str) -> anyhow::Result<ToolOutput> {
         }
         let status = resp.status();
         let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-        if !(ctype.is_empty() || ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("xml")) {
-            bail!("unsupported content type {ctype}");
-        }
         let mut body = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             body.extend_from_slice(&chunk?);
-            if body.len() > MAX_FETCH_BYTES {
-                body.truncate(MAX_FETCH_BYTES);
+            if body.len() > max {
+                body.truncate(max);
                 break;
             }
         }
-        let raw = String::from_utf8_lossy(&body);
-        let (title, text) = if ctype.contains("html") || raw.trim_start().starts_with('<') { html_to_text(&raw) } else { (String::new(), raw.to_string()) };
-        let header = if status.is_success() { String::new() } else { format!("(HTTP {status})\n") };
-        return Ok(ToolOutput {
-            text: clip(&format!("{header}{}{text}", if title.is_empty() { String::new() } else { format!("# {title}\n\n") }), MAX_RESULT_CHARS),
-            sources: vec![json!({ "title": title, "url": url.as_str() })],
-        });
+        return Ok(Fetched { status, ctype, body, url });
     }
     bail!("too many redirects")
+}
+
+fn is_credential_header(name: &str) -> bool {
+    ["authorization", "cookie", "proxy-authorization", "x-api-key"].iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+async fn fetch_url(raw: &str) -> anyhow::Result<ToolOutput> {
+    let Fetched { status, ctype, body, url } = fetch_bytes(raw, MAX_FETCH_BYTES, &[]).await?;
+    if !(ctype.is_empty() || ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("xml")) {
+        bail!("unsupported content type {ctype}");
+    }
+    let raw = String::from_utf8_lossy(&body);
+    let (title, text) = if ctype.contains("html") || raw.trim_start().starts_with('<') { html_to_text(&raw) } else { (String::new(), raw.to_string()) };
+    let header = if status.is_success() { String::new() } else { format!("(HTTP {status})\n") };
+    Ok(ToolOutput {
+        text: clip(&format!("{header}{}{text}", if title.is_empty() { String::new() } else { format!("# {title}\n\n") }), MAX_RESULT_CHARS),
+        sources: vec![json!({ "title": title, "url": url.as_str() })],
+    })
 }
 
 /// Crude readable-text extraction: drop script/style/nav, strip tags, decode common entities.

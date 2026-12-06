@@ -1,10 +1,13 @@
-import { effortRank } from './ui.js';
+import { modelPicker, rememberModelNames } from './ui.js';
 import { request } from './api.js';
-import { toast, modelLabel } from './ui.js';
+import { toast, modelLabel, h } from './ui.js';
+import { isImportableLink, openImportSheet } from './imports.js';
 import { MessageView } from './messages.js';
 import { RunController } from './runs.js';
 import { anchorCards } from './learning.js';
 import { AttachmentTray } from './files.js';
+import { ChatInputQueue } from './chat-queue.js';
+import { ChatApprovals } from './chat-approvals.js';
 
 const PENDING_USER = 'pending-user';
 const PENDING_ASSISTANT = 'pending-assistant';
@@ -23,12 +26,13 @@ export class Chat {
     this.mode = 'build';
     this.modeBusy = false;
     this.pendingMode = false;
-    this.familyEl = document.getElementById('model-family');
+    this.pickerEl = document.getElementById('model-picker');
     this.sendEl = document.getElementById('send-btn');
     this.stopEl = document.getElementById('stop-btn');
     this.titleEl = document.getElementById('chat-title');
 
     this.models = [];
+    this.allModels = null;
     this.defaultModel = '';
     this.model = '';
     this.conversationId = null;
@@ -60,6 +64,8 @@ export class Chat {
     this.view = new MessageView(this);
     this.runs = new RunController(this);
     this.attachments = new AttachmentTray(this);
+    this.inputQueue = new ChatInputQueue(this);
+    this.approvals = new ChatApprovals();
     this.sendAttachments = [];
     this.bind();
   }
@@ -76,20 +82,9 @@ export class Chat {
       }
     });
     this.inputEl.addEventListener('input', () => this.autoGrow());
-    this.familyEl.addEventListener('change',()=>{this.setModel(this.models.find(m=>this.family(m.id)===this.familyEl.value)?.id||'');this.modelEl.dispatchEvent(new Event('change'));});
-    this.modelEl.addEventListener('change', () => {
-      this.model = this.modelEl.value;
-      if (this.conversationId) {
-        request(`/v1/conversations/${this.conversationId}`, { method: 'PATCH', body: { model: this.model } })
-          .then((updated) => {
-            if (updated && updated.conversation) {
-              this.conversation = updated.conversation;
-              this.callbacks.onConversation?.(updated.conversation);
-            }
-          })
-          .catch(() => {});
-      }
-    });
+    this.inputEl.addEventListener('paste', (event) => this.offerImport(event.clipboardData?.getData('text')));
+    this.pickerEl.addEventListener('click', () => this.openModelPicker());
+    this.modelEl.addEventListener('change', () => this.chooseModel(this.modelEl.value));
     this.modeEl.addEventListener('change', () => this.changeMode(this.modeEl.value));
     this.stopEl.addEventListener('click', () => this.stop());
     this.jumpEl.addEventListener('click', () => {
@@ -100,27 +95,67 @@ export class Chat {
     this.listEl.addEventListener('click', (event) => this.view.onClick(event));
   }
 
-  setModels(models, defaultModel = '') {
-    this.models = Array.isArray(models) && models.length ? [...models].sort((a,b) => effortRank(b.id) - effortRank(a.id)) : [];
+  /** `models` is /v1/models' `data`: { id, name, group, efforts, effort }. */
+  setModels(models, defaultModel = '', note = '') {
+    this.modelsNote = note;
+    this.models = Array.isArray(models) ? models.filter((m) => m && m.id) : [];
+    this.allModels = null;
+    rememberModelNames(this.models);
     this.defaultModel = defaultModel || this.models[0]?.id || '';
-    const current = this.model || this.defaultModel;
-    this.familyEl.replaceChildren(...[...new Set(this.models.map(m=>this.family(m.id)))].map(id=>option(id,id)));
-    this.setModel(current);
+    this.setModel(this.model || this.defaultModel);
   }
 
-  family(id) { return effortRank(id)>0 ? 'DeepSeek' : id; }
+  modelInfo(id) {
+    return this.models.find((m) => m.id === id) || this.allModels?.find((m) => m.id === id) || null;
+  }
 
+  /** Show `id` (which may be off the offered list, e.g. an older chat's) as the current model. */
   setModel(id) {
-    const selected=this.models.find(m=>m.id===id)||(id?{id}:this.models[0]);
-    const available=selected&&!this.models.some(m=>m.id===selected.id)?[...this.models,selected]:this.models;
-    const family=selected?this.family(selected.id):'';
-    if(family&&![...this.familyEl.options].some(o=>o.value===family))this.familyEl.append(option(family,family));
-    this.familyEl.value=family;
-    this.modelEl.replaceChildren(...available.filter(m=>this.family(m.id)===family).map(m=>option(m.id,effortRank(m.id)>0?modelLabel(m.id):'Default effort')));
-    if(!this.modelEl.options.length)this.modelEl.append(option('','Default'));
-    this.modelEl.value=selected?.id||'';
-    this.model=this.modelEl.value;
-    this.modelEl.disabled=family!=='DeepSeek';
+    const value = id || this.defaultModel || this.models[0]?.id || '';
+    const info = this.modelInfo(value);
+    const name = info?.name || (value ? modelLabel(value) : 'Default model');
+    this.model = value;
+    this.pickerEl.querySelector('.model-picker-name').textContent = name;
+    this.pickerEl.title = value && value !== name ? `${name} (${value})` : 'Choose a model';
+    this.pickerEl.setAttribute('aria-label', `Model: ${name}`);
+    // The effort picker appears only for a model served in effort variants.
+    const efforts = info?.efforts?.length > 1 ? info.efforts : [];
+    this.modelEl.replaceChildren(...efforts.map((e) => option(e, this.modelInfo(e)?.effort || modelLabel(e))));
+    this.modelEl.hidden = !efforts.length;
+    if (efforts.length) this.modelEl.value = value;
+  }
+
+  /** The user picked a model or effort: remember it on this chat. */
+  chooseModel(id) {
+    if (!id) return;
+    this.setModel(id);
+    if (this.conversationId) {
+      request(`/v1/conversations/${this.conversationId}`, { method: 'PATCH', body: { model: this.model } })
+        .then((updated) => {
+          if (updated && updated.conversation) {
+            this.conversation = updated.conversation;
+            this.callbacks.onConversation?.(updated.conversation);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  openModelPicker() {
+    modelPicker(this.pickerEl, {
+      models: this.models,
+      current: this.model,
+      note: this.modelsNote,
+      loadAll: async () => {
+        if (!this.allModels) {
+          const result = await request('/v1/models?all=1');
+          this.allModels = Array.isArray(result?.data) ? result.data : [];
+          rememberModelNames(this.allModels);
+        }
+        return this.allModels;
+      },
+      onPick: (id) => this.chooseModel(id),
+    });
   }
 
   async changeMode(mode) {
@@ -134,6 +169,8 @@ export class Chat {
   }
 
   newChat() {
+    this.approvals.setContext(null);
+    this.inputQueue.reset();
     this.mode='build';this.pendingMode=false;this.modeEl.value='build';this.modeEl.disabled=false;
     this.abortStream();
     this.conversationId = null;
@@ -162,6 +199,8 @@ export class Chat {
   }
 
   async openConversation(id) {
+    this.approvals.setContext(id);
+    this.inputQueue.reset();
     this.abortStream();
     this.editingId = null;
     this.conversationId = id;
@@ -191,6 +230,7 @@ export class Chat {
     this.conversation = detail.conversation;
     this.modeEl.disabled=!!detail.conversation.owner_id && detail.conversation.owner_id!==this.callbacks.getUserId?.();
     this.messages = Array.isArray(detail.messages) ? detail.messages : [];
+    this.inputQueue.load(detail.queued_messages);
     this.editingId = null;
     this.setModel(detail.conversation.model || this.model);
     this.titleEl.textContent = detail.conversation.title || 'New chat';
@@ -243,23 +283,25 @@ export class Chat {
 
   async send() {
     const text = this.inputEl.value.trim();
-    if (!text || this.streaming || this.modeBusy) return;
+    if (!text || this.modeBusy || this.inputQueue.busy) return;
     if (!this.attachments.canSend()) {
       toast('Wait for the upload to finish.', 'info');
       return;
     }
 
+    if(this.streaming && this.conversationId){if(!this.runId){toast("Waiting for the first message to be accepted.","info");return;}await this.inputQueue.send(text);return;}
+
     if (!this.conversationId) {
       this.modeBusy=true;this.modeEl.disabled=true;
       try {
         const extra = this.callbacks.newChatOptions?.() || {};
-        const conversation = await request('/v1/conversations', { method: 'POST', body: { model: extra.preset_id ? undefined : this.model, ...extra } });
+        if (this.approvals.loading || this.approvals.busy) throw new Error('Wait for approval settings to finish loading, then send again.');
+        if (!this.approvals.settings) throw new Error('Retry loading approval settings before starting the chat.');
+        const conversation = await request('/v1/conversations', { method: 'POST', body: { model: extra.preset_id ? undefined : this.model, ...extra, tool_approval_mode: this.approvals.newChatMode() } });
+        this.approvals.setContext(conversation.id);
         this.conversation = conversation;
         this.conversationId = conversation.id;
         this.pendingMode=this.mode!=='build';
-        if (![...this.modelEl.options].some((model) => model.value === conversation.model)) {
-          this.modelEl.append(option(conversation.model, modelLabel(conversation.model)));
-        }
         this.setModel(conversation.model);
         this.titleEl.textContent = conversation.title || 'New chat';
         this.callbacks.onConversation?.(conversation);
@@ -470,6 +512,7 @@ export class Chat {
       if (!detail || !detail.conversation || detail.conversation.id !== this.conversationId) return;
       this.conversation = detail.conversation;
       this.messages = Array.isArray(detail.messages) ? detail.messages : [];
+      this.inputQueue.load(detail.queued_messages);
       this.setModel(detail.conversation.model || this.model);
       this.titleEl.textContent = detail.conversation.title || 'New chat';
       this.renderMessages();
@@ -503,7 +546,7 @@ export class Chat {
 
   startThinkingTimer() {
     this.stopThinkingTimer();
-    this.thinkingTimer = window.setInterval(() => this.updateStreamingNode(), 500);
+    this.thinkingTimer = window.setInterval(() => this.view.updateElapsed(), 1000);
   }
 
   stopThinkingTimer() {
@@ -523,14 +566,30 @@ export class Chat {
 
   setStreamingUI() {
     this.modeEl.disabled = this.streaming || this.modeBusy || !!(this.conversation?.owner_id && this.conversation.owner_id!==this.callbacks.getUserId?.());
-    this.sendEl.hidden = this.streaming;
+    this.sendEl.hidden = false;
     this.stopEl.hidden = !this.streaming;
-    this.sendEl.disabled = this.streaming;
+    this.sendEl.disabled = this.inputQueue?.busy || this.modeBusy;
+    this.sendEl.setAttribute('aria-label',this.streaming?'Queue message':'Send message');
+    this.sendEl.title=this.streaming?'Queue message':'Send message';
+    this.inputQueue?.render();
     this.callbacks.onStreaming?.(this.streaming);
   }
 
   scrollToBottom(force = false) {
     this.view.scrollToBottom(force);
+  }
+
+  /** A pasted link to a post or repo: offer Share to Burrow next to the composer. */
+  offerImport(text) {
+    const link = isImportableLink(text);
+    if (!link) return;
+    this.importChip?.remove();
+    const close = () => { this.importChip?.remove(); this.importChip = null; };
+    this.importChip = h('div', { class: 'import-chip', role: 'status' },
+      h('span', { text: 'Does this link mention a skill or MCP server?' }),
+      h('button', { class: 'btn small', type: 'button', text: 'Add to Burrow', onclick: () => { close(); openImportSheet({ url: link, projectId: this.conversation?.project_id || null }); } }),
+      h('button', { class: 'chip-remove', type: 'button', 'aria-label': 'Dismiss', title: 'Dismiss', text: '×', onclick: close }));
+    this.formEl.prepend(this.importChip);
   }
 
   autoGrow() {

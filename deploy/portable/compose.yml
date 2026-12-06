@@ -1,0 +1,92 @@
+name: burrow
+services:
+  postgres:
+    image: pgvector/pgvector:pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run install.sh first}
+      HARNESS_DB_PASSWORD: ${HARNESS_DB_PASSWORD:?Run install.sh first}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ../postgres-init.sh:/docker-entrypoint-initdb.d/10-burrow.sh:ro
+      - ../postgres-init.sql:/harness-init.sql:ro
+    networks: [database]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    image: quay.io/ai-openshell/gateway:0.1.11@sha256:bd9d96fe8c9dd178028e74a99f9212fc00098123bae238a25d340ad9426b646e
+    restart: unless-stopped
+    user: "0:0"
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      XDG_STATE_HOME: ${BURROW_DATA:?}/gateway-state
+    command:
+      - --config
+      - ${BURROW_DATA}/gateway.toml
+      - --bind-address
+      - ${BURROW_GATEWAY_IP:?}
+      - --tls-cert
+      - ${BURROW_DATA}/pki/server/tls.crt
+      - --tls-key
+      - ${BURROW_DATA}/pki/server/tls.key
+      - --tls-client-ca
+      - ${BURROW_DATA}/pki/ca.crt
+      - --db-url
+      - sqlite://${BURROW_DATA}/gateway-state/gateway.db?mode=rwc
+    volumes:
+      # The trusted gateway is the only service with Docker authority.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${BURROW_DATA}/gateway.toml:${BURROW_DATA}/gateway.toml:ro
+      - ${BURROW_DATA}/pki/server:${BURROW_DATA}/pki/server:ro
+      - ${BURROW_DATA}/pki/ca.crt:${BURROW_DATA}/pki/ca.crt:ro
+      - ${BURROW_DATA}/pki/jwt:${BURROW_DATA}/pki/jwt:ro
+      - ${BURROW_DATA}/gateway-state:${BURROW_DATA}/gateway-state
+    tmpfs: [/tmp]
+
+  burrow:
+    image: burrow:portable
+    build: { context: ../.., dockerfile: deploy/portable/Dockerfile, target: api }
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres: { condition: service_healthy }
+      gateway: { condition: service_started }
+    environment:
+      DATABASE_URL: postgres://harness:${HARNESS_DB_PASSWORD}@postgres:5432/harness
+      HARNESS_ALLOW_NO_ACCESS: "1"
+      HARNESS_WORKSPACE_BACKEND: openshell
+      HARNESS_PROVISIONER_CONFIG: /runtime/openshell.toml
+      HARNESS_SANDBOX_USERS: ${HARNESS_SANDBOX_USERS:-admins}
+      HARNESS_SECRETS_KEY_FILE: /run/secrets/sealing-key
+      HARNESS_DATA_DIR: /data/rag
+      HARNESS_EGRESS_LISTEN: 0.0.0.0:3128
+      HARNESS_EGRESS_PROXY_URL: http://host.openshell.internal:3128
+      HARNESS_EGRESS_MODE: allowlist
+      ENGINE_BASE_URL: ${ENGINE_BASE_URL:-http://host.docker.internal:11434/v1}
+      RUST_LOG: harness=info
+    extra_hosts: [host.docker.internal:host-gateway]
+    volumes:
+      - ${BURROW_DATA}/app:/data
+      - ${BURROW_DATA}/client:/runtime:ro
+      - ${BURROW_DATA}/sealing-key:/run/secrets/sealing-key:ro
+    tmpfs: [/tmp]
+    ports:
+      - "${BURROW_BIND:-127.0.0.1}:3100:3100"
+      - "127.0.0.1:3128:3128"
+    networks: [database, outbound]
+
+volumes:
+  postgres:
+networks:
+  database: { internal: true }
+  outbound:

@@ -1,12 +1,21 @@
 import { openIntegrationScope } from './integration-scopes.js';
 import { request, getToken, uploadFile, downloadFile } from './api.js';
-import { h, mountView, emptyState } from './ui.js';
+import { h, mountView, emptyState, readableValue } from './ui.js';
 import { fields, choices, initialDraft, answerContent, safeRequestURL, isPending } from './mcp-forms.js';
 
 const activeTask = row => ['working', 'input_required', 'cancel_requested'].includes(row.status);
 const text = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 const note = value => h('p', { class: 'muted', text: value });
-const pre = value => h('pre', { class: 'mcp-content', text: text(value) });
+// Objects read as label/value lists; a tool result's text parts read as plain text.
+const pre = value => {
+  if (value && typeof value === 'object') {
+    const parts = Array.isArray(value.content) ? value.content.filter(c => c?.type === 'text' && c.text).map(c => c.text) : [];
+    return parts.length ? h('pre', { class: 'mcp-content', text: parts.join('\n\n') }) : readableValue(value);
+  }
+  return h('pre', { class: 'mcp-content', text: text(value) });
+};
+const scopeNames = { mine: 'Added by you', global: 'Added by an admin', shared: 'Shared with you' };
+const transportNames = { http: 'Web', sse: 'Web', streamable_http: 'Web', stdio: 'Local command' };
 const actions = (...nodes) => h('div', { class: 'life-actions' }, ...nodes);
 let fieldSequence = 0;
 const label = (title, control) => {
@@ -82,14 +91,14 @@ export function openMcp({ user, onAttach, initial = 'Input requests', container 
   function render() {
     content.replaceChildren();
     if (current === 'Files') {
-      const input = h('input', { type: 'file', 'aria-label': 'Import file into Burrow' });
+      const input = h('input', { type: 'file', class: 'sr-only', 'aria-label': 'Import file into Burrow' });
       input.addEventListener('change', () => s.work(async () => {
         const file = input.files[0]; if (!file) return;
         input.disabled = true;
         try { await uploadFile(file, { opaque: true, signal: s.signal }); if (s.valid()) await list('Files'); }
         finally { input.disabled = false; }
       }));
-      content.append(note('Imported files are stored privately without indexing. Sending them to a connector requires a separate approval.'), input);
+      content.append(note('Imported files are stored privately without indexing. Sending them to a connector requires a separate approval.'), h('label', { class: 'btn' }, 'Import a file…', input));
     }
     if (current === 'Connectors') content.append(s.button('Add connector', () => addConnector(user, () => list(current))));
     if (!rows.length) content.append(current === 'Approvals' ? emptyState({ icon: 'check', title: 'Nothing to approve', text: 'When a connector wants to do something sensitive, Burrow asks you here first.' })
@@ -112,7 +121,7 @@ export function openMcp({ user, onAttach, initial = 'Input requests', container 
         ));
       } else {
         const editable = user?.role === 'admin' || row.scope === 'mine';
-        item.append(h('div', {}, h('h3', { text: row.name }), note(`${row.scope} · ${row.transport} · ${row.enabled ? 'Enabled' : 'Disabled'} · ${row.tools?.length || 0} tools`), row.last_error ? note('Connection error. Refresh or inspect configuration.') : null,
+        item.append(h('div', {}, h('h3', { text: row.name }), note(`${scopeNames[row.scope] || row.scope} · ${transportNames[row.transport] || row.transport} · ${row.enabled ? 'On' : 'Off'} · ${row.tools?.length || 0} tools`), row.last_error ? note('Connection error. Refresh or inspect configuration.') : null,
           actions(s.button('Refresh', async () => { await s.call(`/v1/mcp/servers/${row.id}/refresh`, { method: 'POST' }); await list(current); }),
             editable ? s.button(row.enabled ? 'Disable' : 'Enable', async () => { await s.call(`/v1/mcp/servers/${row.id}`, { method: 'PATCH', body: { enabled: !row.enabled } }); await list(current); }) : null,
             row.scope === 'mine' ? s.button('Projects', () => openIntegrationScope('mcp', row.id, row.name)) : null,

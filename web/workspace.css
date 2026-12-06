@@ -204,7 +204,7 @@
 }
 .share-url { overflow: hidden; text-overflow: ellipsis; }
 
-@media (max-width: 800px) {
+@media (width < 800px) {
   .library-row { flex-direction: column; }
   .library-actions { justify-content: flex-start; }
   .library-params { grid-template-columns: 1fr; }

@@ -19,6 +19,7 @@
 pub mod changes;
 pub mod contrast;
 pub mod curator;
+pub mod groups;
 pub mod hermes;
 pub mod memory;
 pub mod privacy;
@@ -123,18 +124,47 @@ pub struct Settings {
     pub auto_apply: bool,
     pub last_curated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_curator_report: Option<Value>,
+    /// When a long chat is summarised, as a share of the model's context
+    /// (0.3–0.95). None = the server's default.
+    pub compact_at: Option<f32>,
+    /// Keep details the summary drops but that matter later as memories.
+    pub compact_memories: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { memory_enabled: true, review_enabled: true, auto_apply: true, last_curated_at: None, last_curator_report: None }
+        Self { memory_enabled: true, review_enabled: true, auto_apply: true, last_curated_at: None, last_curator_report: None, compact_at: None, compact_memories: true }
     }
 }
 
-pub async fn settings(tx: &mut Tx) -> sqlx::Result<Settings> {
-    Ok(sqlx::query_as(
-        "SELECT memory_enabled, review_enabled, auto_apply, last_curated_at, last_curator_report FROM learning_settings",
+const SETTINGS_COLS: &str = "memory_enabled, review_enabled, auto_apply, last_curated_at, last_curator_report, compact_at, compact_memories";
+
+/// Auto-compact choices sent with a settings change. `compact_at`: outer
+/// None = unchanged, Some(None) = back to the server default.
+#[derive(Debug, Default)]
+pub struct CompactPatch {
+    pub compact_at: Option<Option<f32>>,
+    pub compact_memories: Option<bool>,
+}
+
+pub async fn update_compact(tx: &mut Tx, owner: Uuid, p: &CompactPatch) -> sqlx::Result<Settings> {
+    sqlx::query(
+        "INSERT INTO learning_settings (owner_id, compact_at, compact_memories) VALUES ($1, $3, coalesce($4, TRUE))
+         ON CONFLICT (owner_id) DO UPDATE SET
+            compact_at = CASE WHEN $2 THEN $3 ELSE learning_settings.compact_at END,
+            compact_memories = coalesce($4, learning_settings.compact_memories)",
     )
+    .bind(owner)
+    .bind(p.compact_at.is_some())
+    .bind(p.compact_at.flatten())
+    .bind(p.compact_memories)
+    .execute(&mut **tx)
+    .await?;
+    settings(tx).await
+}
+
+pub async fn settings(tx: &mut Tx) -> sqlx::Result<Settings> {
+    Ok(sqlx::query_as(&format!("SELECT {SETTINGS_COLS} FROM learning_settings"))
     .fetch_optional(&mut **tx)
     .await?
     .unwrap_or_default())
@@ -154,7 +184,7 @@ pub async fn update_settings(
             memory_enabled = coalesce($2, learning_settings.memory_enabled),
             review_enabled = coalesce($3, learning_settings.review_enabled),
             auto_apply = coalesce($4, learning_settings.auto_apply)
-         RETURNING memory_enabled, review_enabled, auto_apply, last_curated_at, last_curator_report",
+         RETURNING memory_enabled, review_enabled, auto_apply, last_curated_at, last_curator_report, compact_at, compact_memories",
     )
     .bind(owner)
     .bind(memory_enabled)
@@ -286,7 +316,9 @@ pub async fn prepare(
             query.extend(prev.content.chars().take(300));
         }
 
-        let entries = memory::ranked(&mut tx, &query).await?;
+        let project: Option<Uuid> = sqlx::query_scalar("SELECT project_id FROM conversations WHERE id = $1")
+            .bind(conversation_id).fetch_optional(&mut *tx).await?.flatten();
+        let entries = memory::ranked(&mut tx, &query, project).await?;
         let (mem_text, used) = memory::render(&entries, hub.cfg.memory_budget_tokens);
         if entries.iter().any(|entry| used.contains(&entry.id) && (entry.tainted || entry.source_capture_id.is_some())) {
             rl.taint_reasons.push("untrusted saved memory in context".into());

@@ -6,7 +6,8 @@ import { renderProjectPage, renderProjectsLibrary, openCreateProject } from './p
 import { request, getToken, setToken, clearToken, onUnauthorized } from './api.js';
 import { Chat } from './chat.js';
 import { Sidebar } from './sidebar.js';
-import { renderSettings, privacyContent } from './settings.js';
+import { renderSettings, privacyContent, UI_VERSION } from './settings.js';
+import { installFeedback } from './feedback.js';
 import { resetMcp } from './mcp.js';
 import { Remote } from './remote.js';
 import { openInbox, startInboxBadge } from './autonomy.js';
@@ -15,9 +16,10 @@ import { renderMemory } from './memory.js';
 import { renderIntegrations } from './integrations.js';
 import { openKnowledge } from './knowledge.js';
 import { startLearningEvents } from './learning.js';
-import { toast, browserName, FALLBACK_MODELS, h, openModal, closeAllModals, icon, segmented, popoverMenu, mountView } from './ui.js';
+import { toast, browserName, FALLBACK_MODELS, h, openModal, closeAllModals, icon, popoverMenu, mountView } from './ui.js';
 import { googleAvailable, startGoogleSignIn, completeGoogleSignIn } from './oauth.js';
 import { loadPresets } from './library.js';
+import { openImportSheet } from './imports.js';
 import { FolderBar } from './chatmeta.js';
 import { SlashPrompts } from './slash.js';
 import { requirePasswordChange } from './passwordgate.js';
@@ -53,19 +55,11 @@ const contextEl = $('new-chat-context');
 // Fill the icon placeholders in the static markup from the shared icon set.
 for (const node of document.querySelectorAll('[data-icon]')) node.replaceWith(icon(node.dataset.icon, node.classList.contains('rail-icon') ? 22 : 20));
 
-// Build | Plan: a two-segment control that behaves like the <select> chat.js expects.
+// Work mode and approval mode are independent choices in the composer.
 const modeHost = $('chat-mode');
-let modeValue = 'build';
-const modeControl = segmented([{ value: 'build', label: 'Build' }, { value: 'plan', label: 'Plan' }], 'build', value => {
-  modeValue = value;
-  modeControl.dispatchEvent(new Event('change'));
-}, { role: 'radiogroup', label: 'Mode', compact: true });
-modeControl.id = 'chat-mode';
-modeControl.classList.add('mode-toggle');
-modeControl.title = modeHost.title;
+const modeControl = h('select', { id: 'chat-mode', class: 'work-mode-select', 'aria-label': 'Work mode', title: 'Build runs tools and makes changes. Plan outlines an approach without tools.' },
+  h('option', { value: 'build', text: 'Build' }), h('option', { value: 'plan', text: 'Plan' }));
 modeHost.replaceWith(modeControl);
-Object.defineProperty(modeControl, 'value', { get: () => modeValue, set: value => { modeValue = value === 'plan' ? 'plan' : 'build'; modeControl.set(modeValue); } });
-Object.defineProperty(modeControl, 'disabled', { get: () => modeControl.buttons[0].disabled, set: value => { for (const b of modeControl.buttons) b.disabled = !!value; } });
 
 let user = null;
 let sessionToken = getToken();
@@ -129,8 +123,8 @@ const chat = new Chat({
     return options;
   },
 });
-// The attach button (added by the chat) and Build | Plan share the left of the row.
-document.querySelector('.composer-left')?.append(modeControl);
+// Keep the work and approval choices beside the attachment control.
+document.querySelector('.composer-left')?.append(modeControl, chat.approvals.element);
 
 const splitWorkspace = installSplitWorkspace({ main, chat });
 sidebar.callbacks.onSplit = id => splitWorkspace.add(id);
@@ -143,6 +137,9 @@ const artifacts = new Artifacts({
 });
 
 const remote = new Remote({ chat, sidebar, onOpen: id => router.go(href('chats', id)) });
+
+// Feedback to the admins: a rail button (wide screens) and an edge tab (phones).
+const feedback = installFeedback({ shell, rail: $('app-rail'), version: UI_VERSION });
 
 const folderBar = new FolderBar({ container: $('folder-bar'), onChange: filter => sidebar.setFilter(filter) });
 sidebar.callbacks.onTagsChanged = () => folderBar.load();
@@ -158,7 +155,7 @@ const slash = new SlashPrompts({
     { command: 'projects', title: 'Browse projects', action: () => router.go('#/chats/projects') },
     { command: 'artifacts', title: 'Documents, boards and sheets', action: () => router.go('#/chats/artifacts') },
     { command: 'knowledge', title: 'Your reference documents', action: () => router.go('#/chats/knowledge') },
-    { command: 'model', title: 'Choose your model', action: () => { chat.modelEl.focus(); try { chat.modelEl.showPicker(); } catch {} } },
+    { command: 'model', title: 'Choose your model', action: () => chat.openModelPicker() },
     { command: 'notes', title: 'Quick notes', action: () => panels.open('notes') },
     { command: 'automations', title: 'Scheduled work', action: () => router.go('#/automations') },
     { command: 'memory', title: 'What Burrow remembers', action: () => router.go('#/memory') },
@@ -205,6 +202,7 @@ $('new-btn').addEventListener('click', event => popoverMenu(event.currentTarget,
   { label: 'New chat from preset…', icon: 'sliders', disabled: !presets.length, onclick: () => choose('New chat from preset', presets.map(p => ({ label: p.name, onclick: () => startNewChat({ presetId: p.id }) }))) },
   { separator: true },
   { label: 'New project', icon: 'plus', onclick: () => createProject() },
+  { label: 'Add from a post…', icon: 'upload', onclick: () => openImportSheet() },
 ], { label: 'New' }));
 
 $('library-btn').addEventListener('click', event => popoverMenu(event.currentTarget, [
@@ -226,7 +224,7 @@ function choose(title, items) {
 }
 function createProject() { openCreateProject({ onCreated: p => { sidebar.load(true); router.go(`#/chats/project/${encodeURIComponent(p.id)}`); } }); }
 function openNotifications() {
-  openInbox({ onOpenConversation: id => router.go(href('chats', id)), onUnreadChanged: () => inboxPoll?.refresh() });
+  openInbox({ onOpenConversation: id => router.go(href('chats', id)), onOpenImport: id => openImportSheet({ importId: id }), onUnreadChanged: () => inboxPoll?.refresh() });
 }
 
 // ---------- routing ----------
@@ -245,7 +243,9 @@ function pageKey(route) {
 async function guard(route) {
   if (!user) return true;
   const toArtifacts = route.dest === 'chats' && route.library === 'artifacts';
-  if (artifactsOpen && !toArtifacts && !artifacts.stop()) return false;
+  if (artifactsOpen && !toArtifacts && !await artifacts.stop()) return false;
+  // "← Library" and artifact-to-artifact links replace the open editor too.
+  if (artifactsOpen && toArtifacts && artifacts.artifact && artifacts.artifact.id !== route.itemId && !await artifacts.canReplace()) return false;
   const key = pageKey(route);
   if (currentPage && currentPage.key !== key && destEl._view) {
     if (!await destEl._view.leave()) return false;
@@ -377,7 +377,8 @@ async function showArtifactsRoute(id) {
 }
 
 async function openArtifactById(id, from = {}) {
-  if (artifacts.artifact?.id !== id && !artifacts.canReplace()) return false;
+  // While the editor is open the route guard asks instead, so it isn't asked twice.
+  if (!artifactsOpen && artifacts.artifact?.id !== id && !await artifacts.canReplace()) return false;
   artifactReturn = from?.fromChat ? href('chats', from.fromChat) : from?.fromProject ? `#/chats/project/${encodeURIComponent(from.fromProject)}/artifacts` : null;
   router.go(href('chats', 'artifacts', id));
   return true;
@@ -393,6 +394,13 @@ window.addEventListener('harness-account-changed', event => {
   const replacement = getToken();
   showAuth(false, false);
   if (replacement) bootstrap();
+});
+// Cloud API models were added or removed in Settings: refresh the chat's picker.
+window.addEventListener('burrow-models-changed', async () => {
+  try {
+    const list = await request('/v1/models');
+    if (Array.isArray(list?.data) && list.data.length) chat.setModels(list.data, list?.default || '', chat.modelsNote || '');
+  } catch { /* the picker keeps its current list */ }
 });
 window.addEventListener('beforeunload', event => { if (suspendedDraft) { event.preventDefault(); event.returnValue = ''; } });
 
@@ -452,6 +460,7 @@ function showAuth(reauthenticate = false, removeToken = true) {
   chat.sendAttachments = [];
   chat.autoGrow();
   remote.stop();
+  feedback.reset();
   slash.close();
   slash.refresh();
   folderBar.closeMenu();
@@ -522,13 +531,15 @@ async function bootstrap() {
     }
     let models = FALLBACK_MODELS;
     let defaultModel = '';
+    let modelsNote = '';
     try {
       const list = await request('/v1/models');
       if (Array.isArray(list?.data) && list.data.length) models = list.data;
       defaultModel = list?.default || '';
+      modelsNote = list?.engine_error ? `${list.engine_error} Claude and Codex still answer, using your own sign-in.` : '';
     } catch { /* Without the list, new chats use the server's default model. */ }
     if (!current()) return;
-    chat.setModels(models, defaultModel);
+    chat.setModels(models, defaultModel, modelsNote);
     authScreen.hidden = true;
     shell.hidden = false;
     chat.newChat();
@@ -616,7 +627,7 @@ document.addEventListener('keydown', event => {
   const mod = event.metaKey || event.ctrlKey;
   if (mod && event.key.toLowerCase() === 'k') {
     event.preventDefault();
-    if (currentRoute.dest !== 'chats' || currentPage || window.matchMedia('(max-width: 799px)').matches) router.go('#/chats');
+    if (currentRoute.dest !== 'chats' || currentPage || window.matchMedia('(width < 800px)').matches) router.go('#/chats');
     searchInput.focus();
     searchInput.select();
     return;

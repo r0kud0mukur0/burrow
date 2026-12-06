@@ -43,6 +43,8 @@ pub struct SettingsPatch {
     /// `null` clears the choice (the advisor is then off in practice).
     #[serde(default, deserialize_with = "super::nullable")]
     model: Option<Option<String>>,
+    /// Advisors in the order to try them (up to 3); replaces `model` when given.
+    models: Option<Vec<String>>,
     max_tokens: Option<i32>,
     max_reviews_per_day: Option<i32>,
 }
@@ -57,6 +59,34 @@ pub async fn patch_settings(State(st): State<AppState>, u: AuthUser, Json(b): Js
         if !(1..=200).contains(&n) {
             return Err(ApiError::BadRequest("max_reviews_per_day must be between 1 and 200".into()));
         }
+    }
+    if let Some(list) = &b.models {
+        let list: Vec<String> = list.iter().map(|m| m.trim().to_string()).collect();
+        let needs_engine = list.iter().any(|m| advisor::needs_discovery(m));
+        let available = if needs_engine {
+            match advisor::discover_models(&st.engine).await {
+                Ok(a) => a,
+                // The engine is down: advisors already in the list may stay, so
+                // the order can still be changed and Claude or Codex added.
+                Err(e) => {
+                    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+                    let current = advisor::settings(&mut tx).await?.models;
+                    tx.commit().await?;
+                    if list.iter().any(|m| advisor::needs_discovery(m) && !current.contains(m)) {
+                        return Err(ApiError::Upstream(format!("{e:#}")));
+                    }
+                    current
+                }
+            }
+        } else {
+            vec![]
+        };
+        advisor::validate_chain(&available, &list).map_err(ApiError::BadRequest)?;
+        let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+        advisor::set_chain(&mut tx, u.user.id, &list).await?;
+        let s = advisor::update_settings(&mut tx, u.user.id, b.enabled, None, b.max_tokens, b.max_reviews_per_day).await?;
+        tx.commit().await?;
+        return Ok(Json(json!(s)));
     }
     let model = match &b.model {
         Some(Some(m)) => {
@@ -81,11 +111,32 @@ pub async fn patch_settings(State(st): State<AppState>, u: AuthUser, Json(b): Js
 
 /// Discovered models the advisor can be, plus the current choice.
 pub async fn models(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
-    let available = advisor::discover_models(&st.engine).await.map_err(|e| ApiError::Upstream(format!("{e:#}")))?;
+    // An engine outage still lists Claude and Codex, with the reason.
+    let (available, engine_error) = match advisor::discover_models(&st.engine).await {
+        Ok(a) => (a, None),
+        Err(e) => (vec![], Some(format!("{e:#}"))),
+    };
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     let s = advisor::settings(&mut tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({ "data": available, "current": s.model, "enabled": s.enabled })))
+    // The account's own Claude and Codex sign-ins, when it has a workspace to run them in.
+    let mut agents = if crate::provider_bridge::cli_available(&st, u.user.id).await {
+        json!([
+            { "id": "claude", "name": "Claude (your signed-in account)" },
+            { "id": "codex", "name": "Codex (your signed-in account)" },
+        ])
+    } else {
+        json!([])
+    };
+    // Cloud models from the user's API connections (default effort only).
+    if let Value::Array(list) = &mut agents {
+        for e in crate::cloud_api::picker_entries(&st, u.user.id).await {
+            if e["effort"] == "Default" {
+                list.push(json!({ "id": e["id"], "name": format!("{}: {}", e["group"].as_str().unwrap_or(""), e["name"].as_str().unwrap_or("")) }));
+            }
+        }
+    }
+    Ok(Json(json!({ "data": available, "agents": agents, "current": s.model, "chain": s.models, "enabled": s.enabled, "engine_error": engine_error })))
 }
 
 // ---------- reviews ----------

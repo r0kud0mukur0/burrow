@@ -2,7 +2,7 @@
 // scoped artifacts and pinned knowledge, the project codebase diagram and the
 // skills and connectors a project can use.
 import { request, uploadFile, getToken } from './api.js';
-import { h, toast, openModal, formatDate, copyText } from './ui.js';
+import { h, toast, openModal, formatDate, copyText, confirmDialog, promptDialog, featureOff } from './ui.js';
 
 const btn = (text, onclick, extra = {}) => h('button', { class: 'btn', type: 'button', text, onclick, ...extra });
 
@@ -17,27 +17,80 @@ export function instructionsEditor({ value, max, hint, placeholder, save }) {
   let saved = area.value;
   const refresh = () => { count.textContent = `${area.value.length} of ${max} characters`; saveBtn.disabled = area.value === saved; };
   area.addEventListener('input', () => { status.textContent = ''; refresh(); });
-  saveBtn.addEventListener('click', async () => {
+  const doSave = async () => {
     saveBtn.disabled = true; status.textContent = 'Saving…';
-    try { saved = area.value = await save(area.value); status.textContent = 'Saved.'; }
+    let ok = false;
+    try { saved = area.value = await save(area.value); status.textContent = 'Saved.'; ok = true; }
     catch (error) { status.textContent = error.message || 'Could not save.'; }
     refresh();
-  });
+    return ok;
+  };
+  saveBtn.addEventListener('click', doSave);
   refresh();
-  return h('div', { class: 'settings-form' }, h('p', { class: 'muted small', text: hint }), area, h('div', { class: 'modal-actions' }, saveBtn, count, status));
+  const node = h('div', { class: 'settings-form' }, h('p', { class: 'muted small', text: hint }), area, h('div', { class: 'modal-actions' }, saveBtn, count, status));
+  // Lets a sheet ask before closing over unsaved text (see confirmUnsaved).
+  node.isDirty = () => area.value !== saved;
+  node.save = doSave;
+  return node;
 }
 
 export function instructionsSection() {
   const section = h('section', { class: 'settings-section' }, h('h3', { text: 'Custom instructions' }), h('p', { class: 'muted small', text: 'Loading…' }));
   request('/v1/me/instructions').then((v) => {
+    const pick = h('select', { class: 'input', 'aria-label': 'Documents for new projects' },
+      h('option', { value: 'off', text: 'None' }), h('option', { value: 'standard', text: 'Standard set' }));
+    pick.value = v.new_project_documents || 'off';
+    const status = h('span', { class: 'muted small', role: 'status' });
+    pick.addEventListener('change', async () => {
+      status.textContent = 'Saving…';
+      try { await request('/v1/me/instructions', { method: 'PUT', body: { new_project_documents: pick.value } }); status.textContent = 'Saved.'; }
+      catch (e) { status.textContent = e.message; }
+    });
     section.replaceChildren(h('h3', { text: 'Custom instructions' }), instructionsEditor({
       value: v.instructions, max: v.max_chars || 8000,
       hint: 'Burrow follows these in every chat and project, together with any project instructions.',
       placeholder: 'For example: Answer in British English. Keep replies short unless I ask for detail.',
       save: async (text) => (await request('/v1/me/instructions', { method: 'PUT', body: { instructions: text } })).instructions,
-    }));
+    }),
+    h('h3', { text: 'Documents for new projects' }),
+    h('p', { class: 'muted small', text: `The document set a new project starts with. Standard: ${(v.standard_documents || []).map((d) => d.path).join(', ')}. Change it for each project in its settings.` }),
+    h('div', { class: 'inline-form' }, pick, status));
   }).catch((e) => { section.lastChild.textContent = e.message; });
   return section;
+}
+
+/** Edit a project's document set: standard, a custom list ("path: what it holds" per line) or none. */
+export function documentSetEditor({ value, save }) {
+  const set = value || { mode: 'off' };
+  const mode = h('select', { class: 'input', 'aria-label': 'Document set' },
+    h('option', { value: 'standard', text: 'Standard set' }), h('option', { value: 'custom', text: 'Custom list' }), h('option', { value: 'off', text: 'None' }));
+  mode.value = set.mode;
+  const list = h('textarea', { class: 'input', rows: 6, 'aria-label': 'Documents, one per line',
+    placeholder: 'docs/INDEX.md: Map of every document\ndocs/DECISIONS.md: Decisions log',
+    value: (set.documents || []).map((d) => d.purpose ? `${d.path}: ${d.purpose}` : d.path).join('\n') });
+  const preview = h('p', { class: 'muted small' });
+  const status = h('span', { class: 'muted small', role: 'status' });
+  const standard = h('ul', { class: 'small' });
+  request('/v1/me/instructions').then((v) => standard.replaceChildren(...(v.standard_documents || []).map((d) => h('li', { text: `${d.path}: ${d.purpose}` })))).catch(() => {});
+  const refresh = () => {
+    list.hidden = mode.value !== 'custom';
+    standard.hidden = mode.value !== 'standard';
+    preview.textContent = mode.value === 'off'
+      ? 'Burrow manages no documents in this project. Use this when the project’s instructions already define its documents.'
+      : 'Chats in this project create these documents when missing and keep them current. Other projects are not affected.';
+  };
+  mode.addEventListener('change', refresh);
+  const saveBtn = h('button', { class: 'btn primary', type: 'button', text: 'Save documents', onclick: async () => {
+    const documents = mode.value === 'custom' ? list.value.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+      const i = l.indexOf(':');
+      return i > 0 ? { path: l.slice(0, i).trim(), purpose: l.slice(i + 1).trim() } : { path: l, purpose: '' };
+    }) : [];
+    status.textContent = 'Saving…';
+    try { await save({ mode: mode.value, documents }); status.textContent = 'Saved.'; }
+    catch (e) { status.textContent = e.message; }
+  } });
+  refresh();
+  return h('div', { class: 'settings-form' }, mode, preview, standard, list, h('div', { class: 'modal-actions' }, saveBtn, status));
 }
 
 export function openProjectInstructions(project, onSaved) {
@@ -54,34 +107,91 @@ export function openProjectInstructions(project, onSaved) {
   }) });
 }
 
-// ---------- Coding agents (Claude Code, Codex) ----------
+// ---------- Subscriptions (Claude Code, Codex, Kimi, ...) ----------
 
-const providerName = (p) => (p === 'codex' ? 'Codex' : 'Claude Code');
+const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex', kimi: 'Kimi' };
+const providerName = (p) => PROVIDER_NAMES[String(p).split('.')[0]] || p;
 
 export function codingAgentsSection() {
   const list = h('div', {}, h('p', { class: 'muted small', text: 'Checking your workspace…' }));
-  const section = h('section', { class: 'settings-section' }, h('h3', { text: 'Coding agents' }),
-    h('p', { class: 'muted small', text: 'Sign in to your Claude or Codex account inside your private workspace. You finish signing in on the provider’s website; Burrow never sees your password.' }), list);
-  const render = (providers) => list.replaceChildren(...providers.map((p) => h('div', { class: 'settings-row' },
-    h('span', { class: 'label', text: `${providerName(p.provider)} · ${!p.installed ? 'not installed' : p.signed_in ? 'signed in' : p.login?.active ? 'sign-in in progress' : 'not signed in'}` }),
-    p.installed ? btn(p.signed_in ? 'Manage' : 'Sign in', () => openProviderSignIn(p.provider, () => load())) : '',
-  )));
-  const load = () => request('/v1/providers').then((v) => render(v.data || [])).catch((e) => { list.replaceChildren(h('p', { role: 'alert', text: e.message }), btn('Retry', load)); });
+  const section = h('section', { class: 'settings-section' }, h('h3', { text: 'Add your subscription' }),
+    h('p', { class: 'muted small', text: 'Use the plan you already pay for in chats, roles and projects. You sign in on the provider’s website from your private workspace; Burrow never sees your password, and the sign-in stays in your workspace.' }),
+    list,
+    h('p', { class: 'muted small', text: 'More than one account? Add another and sign it in. In a role or the model picker, “Claude (any of your accounts)” tries each account in turn when one is out of usage; “Claude · work” uses only that account.' }));
+  const status = (p) => !p.installed ? 'not installed' : p.signed_in ? 'signed in' : p.login?.active ? 'sign-in in progress' : 'not signed in';
+  const row = (p) => h('div', { class: 'settings-row' },
+    h('span', { class: 'label' }, h('strong', { text: p.account && p.account !== 'main' ? p.account : 'Main account' }), h('span', { class: 'muted small', text: ` · ${status(p)}` })),
+    h('span', { class: 'settings-row-actions' },
+      !p.installed && p.installable && (!p.account || p.account === 'main') ? btn('Install', (e) => install(p, e.currentTarget), { class: 'btn primary' }) : '',
+      p.installed ? btn(p.signed_in ? 'Manage' : 'Sign in', () => openProviderSignIn(p.id || p.provider, () => load(), p.name)) : '',
+      p.account && p.account !== 'main' ? btn('Remove', () => remove(p)) : ''));
+  const install = async (p, button) => {
+    if (!await confirmDialog({ title: `Install ${p.name || providerName(p.provider)}?`, message: `This installs ${providerName(p.provider)}’s official command-line app from npm into your private workspace. It takes a minute or two.`, confirmLabel: 'Install', danger: false })) return;
+    button.disabled = true; button.textContent = 'Installing…';
+    try { await request(`/v1/providers/${p.provider}/install`, { method: 'POST' }); toast('Installed', 'info'); } catch (e) { toast(e.message); }
+    load();
+  };
+  const remove = async (p) => {
+    if (!await confirmDialog({ title: `Remove ${p.name}?`, message: 'This signs the account out of your workspace and removes it. Roles that name it will stop using it.', confirmLabel: 'Remove' })) return;
+    try { await request(`/v1/providers/${p.id}`, { method: 'DELETE' }); } catch (e) { toast(e.message); }
+    load();
+  };
+  const addAccount = async (provider) => {
+    const label = await promptDialog({ title: `Add another ${providerName(provider)} account`, label: 'A short name, such as work or personal (lowercase letters, digits and _)', placeholder: 'work', maxLength: 20, confirmLabel: 'Add and sign in' });
+    if (!label) return;
+    try {
+      const acct = await request(`/v1/providers/${provider}/accounts`, { method: 'POST', body: { label: label.toLowerCase() } });
+      openProviderSignIn(acct.id, () => load(), acct.name);
+    } catch (e) { toast(e.message); }
+    load();
+  };
+  const render = (accounts) => {
+    const groups = new Map();
+    for (const p of accounts) { if (!groups.has(p.provider)) groups.set(p.provider, []); groups.get(p.provider).push(p); }
+    list.replaceChildren(...[...groups].map(([provider, items]) => {
+      const main = items[0];
+      return h('div', { class: 'subscription-group' },
+        h('h4', {}, providerName(provider), main?.plan ? h('span', { class: 'muted small', text: ` · ${main.plan}` }) : ''),
+        ...items.map(row),
+        main?.installed ? h('div', { class: 'modal-actions' }, btn('Add another account', () => addAccount(provider))) : '');
+    }));
+  };
+  const load = () => request('/v1/providers').then((v) => render(v.data || [])).catch((e) => {
+    // Switched off on this server: say so plainly instead of offering a Retry that can't help.
+    if (featureOff(e)) list.replaceChildren(h('p', { class: 'muted small', text: 'Not available on this server.' }));
+    else list.replaceChildren(h('p', { role: 'alert', text: e.message }), btn('Retry', load));
+  });
   load();
   return section;
 }
 
-export function openProviderSignIn(name, onChanged) {
+export function openProviderSignIn(name, onChanged, title = '') {
   const account = getToken();
   let closed = false, timer = 0, busy = false;
   const body = h('div', { class: 'provider-signin' });
-  const modal = openModal({ title: providerName(name), content: body, onClose: () => { closed = true; clearTimeout(timer); onChanged?.(); } });
+  const modal = openModal({ title: title || providerName(name), content: body, onClose: () => { closed = true; clearTimeout(timer); onChanged?.(); } });
   const alive = () => !closed && account === getToken();
-  const call = async (path, options) => {
-    if (busy) return; busy = true;
-    try { const status = await request(`/v1/providers/${name}${path}`, options); if (alive()) render(status); }
-    catch (e) { if (alive()) toast(e.message); }
-    finally { busy = false; }
+  // Requests run one at a time. An action that arrives while a status check is
+  // in flight waits for it instead of being dropped. Returns true on success.
+  let queue = Promise.resolve();
+  let polling = false;
+  const call = (path, options) => {
+    const run = queue.then(async () => {
+      busy = true;
+      try { const status = await request(`/v1/providers/${name}${path}`, options); if (alive()) render(status); return true; }
+      catch (e) {
+        if (alive()) {
+          toast(e.message);
+          // Keep checking while a sign-in is running, so one failed request
+          // does not freeze the sheet on "Signing in…".
+          if (polling) { clearTimeout(timer); timer = setTimeout(() => { if (alive()) call(''); }, 4000); }
+        }
+        return false;
+      }
+      finally { busy = false; }
+    });
+    queue = run.catch(() => {});
+    return run;
   };
 
   // Built once. Polling only updates text and links, so typing in the code box
@@ -97,7 +207,16 @@ export function openProviderSignIn(name, onChanged) {
   const codeRow = h('p', { class: 'provider-code' }, 'Code to enter: ', codeValue, ' ', btn('Copy', () => copyText(codeValue.textContent)));
   const input = h('input', { type: 'text', class: 'provider-code-input', placeholder: 'Paste the code from the website', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Code from the website' });
   const send = h('form', { class: 'provider-code-form' }, input, h('button', { class: 'btn primary', type: 'submit', text: 'Send code' }));
-  send.addEventListener('submit', (e) => { e.preventDefault(); const text = input.value; if (!text.trim()) return; input.value = ''; call('/login/input', { method: 'POST', body: { text } }); });
+  const sendButton = send.querySelector('button');
+  send.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = input.value; if (!text.trim()) return;
+    sendButton.disabled = true; sendButton.textContent = 'Sending…';
+    const ok = await call('/login/input', { method: 'POST', body: { text } });
+    sendButton.disabled = false; sendButton.textContent = 'Send code';
+    // Keep the code in the box if sending failed, so it can be sent again.
+    if (ok) { input.value = ''; toast('Code sent', 'info'); } else input.focus();
+  });
   const screenEl = h('pre', { class: 'workspace-code' });
   const keys = h('div', { class: 'modal-actions' }, ...[['↑', 'up'], ['↓', 'down'], ['Enter', 'enter'], ['Esc', 'escape']].map(([t, key]) => btn(t, () => call('/login/input', { method: 'POST', body: { key } }), { 'aria-label': key })));
   const loginEl = h('div', { class: 'provider-login' },
@@ -110,6 +229,7 @@ export function openProviderSignIn(name, onChanged) {
   function render(s) {
     clearTimeout(timer);
     const login = s.login?.active ? s.login : null;
+    polling = !!login;
     statusEl.textContent = `${!s.installed ? 'Not installed' : s.signed_in ? 'Signed in' : login ? 'Signing in…' : 'Not signed in'}${s.version ? ` · ${s.version}` : ''}`;
     detailEl.textContent = s.detail || '';
     detailBox.hidden = !s.detail;
@@ -121,11 +241,11 @@ export function openProviderSignIn(name, onChanged) {
       codeRow.hidden = !login.code;
       if (login.code) codeValue.textContent = login.code;
       screenEl.textContent = login.screen || '(empty)';
-      timer = setTimeout(() => { if (alive() && !busy) call(''); }, 2000);
+      timer = setTimeout(() => { if (alive()) call(''); }, 2000);
     } else if (s.installed) {
       idleActions.replaceChildren(
         btn(s.signed_in ? 'Sign in with another account' : 'Sign in', () => call('/login', { method: 'POST' }), { class: 'btn primary' }),
-        s.signed_in ? btn('Sign out', () => { if (confirm(`Sign out of ${providerName(name)}? Projects cannot use it until you sign in again.`)) call('/logout', { method: 'POST' }); }, { class: 'btn danger' }) : '');
+        s.signed_in ? btn('Sign out', async () => { if (await confirmDialog({ title: `Sign out of ${providerName(name)}?`, message: 'Projects cannot use it until you sign in again.', confirmLabel: 'Sign out' })) call('/logout', { method: 'POST' }); }, { class: 'btn danger' }) : '');
     }
     const want = [statusEl, ...(login ? [loginEl] : s.installed ? [idleActions] : []), detailBox];
     if (want.length !== body.children.length || want.some((n, i) => body.children[i] !== n)) {
@@ -198,7 +318,11 @@ export function renderContextKnowledge(body, scope) {
     h('p', { class: 'muted small', text: noun === 'chat' ? 'Burrow searches these for every reply in this chat.' : 'Burrow searches these for every reply in every chat in this project.' }),
     pinsEl, status,
     h('div', { class: 'modal-actions' }, btn('Upload a document', () => upload.click()), upload),
-    h('h3', { text: 'Add from your library' }), picker,
+    // Your whole library (every project's knowledge), so it stays folded until asked for.
+    h('details', { class: 'library-picker' },
+      h('summary', { text: 'Pin something from your library' }),
+      h('p', { class: 'muted small', text: `Everything in your library, from all your projects. Nothing here is used by this ${noun} until you pin it.` }),
+      picker),
   );
   let pinned = new Set();
   const render = (pins) => {
@@ -288,7 +412,9 @@ export function layoutGraph(graph) {
 }
 
 export function showCodeGraph(project, map) {
-  const canScan = project.kind === 'sandbox' && project.access?.role !== 'member' && !project.archived;
+  // The server reports when coding tools (which run the scan) are switched off.
+  const runtimeOff = project.kind === 'sandbox' && project.execution && project.execution.state !== 'ready';
+  let canScan = project.kind === 'sandbox' && project.access?.role !== 'member' && !project.archived && !runtimeOff;
   const body = h('div', { class: 'codegraph' });
   const modal = openModal({ title: `Codebase · ${project.name}`, content: body, wide: true, page: true });
   const features = (map?.nodes || []).filter((n) => n.kind !== 'file' && n.path);
@@ -362,7 +488,7 @@ export function showCodeGraph(project, map) {
     graph = v.graph; layout = graph ? layoutGraph(graph) : null; selected = null;
     if (!graph) {
       canvas.hidden = true; listEl.hidden = true;
-      info.textContent = canScan ? 'No diagram yet. Scan the project to draw its folders, files and imports.' : project.kind === 'sandbox' ? 'Only the project owner can scan its workspace.' : 'Diagrams are available for projects in your private workspace.';
+      info.textContent = canScan ? 'No diagram yet. Scan the project to draw its folders, files and imports.' : runtimeOff ? 'No diagram yet. Scanning is not available on this server.' : project.kind === 'sandbox' ? 'Only the project owner can scan its workspace.' : 'Diagrams are available for projects in your private workspace.';
       return;
     }
     canvas.hidden = false; listEl.hidden = false;
@@ -379,7 +505,10 @@ export function showCodeGraph(project, map) {
   async function scan() {
     scanBtn.disabled = true; info.textContent = 'Scanning the workspace. This can take up to a minute…';
     try { apply(await request(`/v1/projects/${project.id}/scan`, { method: 'POST' })); }
-    catch (e) { info.textContent = e.message; }
+    catch (e) {
+      if (featureOff(e)) { canScan = false; scanBtn.remove(); info.textContent = 'Scanning is not available on this server.'; }
+      else info.textContent = e.message;
+    }
     finally { scanBtn.disabled = false; }
   }
   info.textContent = 'Loading…';

@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    approvals::{self, AlwaysOption},
+    approvals,
     db::{self, Tx},
     engine::ChatMessage,
     runs::RunState,
@@ -128,25 +128,8 @@ pub async fn upsert(
     .await
 }
 
-pub async fn set_mode(tx: &mut Tx, id: Uuid, mode: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE agent_sessions SET mode = $2 WHERE id = $1").bind(id).bind(mode).execute(&mut **tx).await?;
-    Ok(())
-}
-
 pub async fn clear_rules(tx: &mut Tx, id: Uuid) -> sqlx::Result<()> {
     sqlx::query("UPDATE agent_sessions SET allow_rules = '[]' WHERE id = $1").bind(id).execute(&mut **tx).await?;
-    Ok(())
-}
-
-async fn add_rule(tx: &mut Tx, id: Uuid, rule: &Value) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE agent_sessions SET allow_rules = allow_rules || jsonb_build_array($2::jsonb)
-         WHERE id = $1 AND NOT allow_rules @> jsonb_build_array($2::jsonb)",
-    )
-    .bind(id)
-    .bind(rule)
-    .execute(&mut **tx)
-    .await?;
     Ok(())
 }
 
@@ -289,10 +272,6 @@ pub fn is_agent_tool(name: &str) -> bool {
     matches!(name, "run_shell" | "read_file" | "write_file" | "edit_file" | "list_files" | "search_files")
 }
 
-fn is_read(name: &str) -> bool {
-    matches!(name, "read_file" | "list_files" | "search_files")
-}
-
 pub fn definitions(s: &AgentSession) -> Vec<Value> {
     let f = |name: &str, desc: String, props: Value, req: &[&str]| {
         json!({ "type": "function", "function": {
@@ -349,7 +328,7 @@ pub fn system_prompt(s: &AgentSession) -> String {
         "You are Burrow, a coding agent working on the user's computer \"{host}\" ({os}) in the directory {cwd}. \
          Use the tools to inspect and change files and to run commands there; the user may be watching from their \
          phone. Read before you edit, keep changes focused, run the project's tests when it makes sense, and say \
-         briefly what you did. Commands run with {shell}. Writes and commands may need the user's approval: if one \
+         briefly what you did. Commands run with {shell}. Tool actions may need the user's approval: if one \
          is denied, ask or take another approach instead of repeating it.",
         host = s.host,
         os = if s.os.is_empty() { "unknown OS" } else { &s.os },
@@ -391,49 +370,6 @@ fn short_args(a: &Value) -> String {
     if s.is_empty() { String::new() } else { format!("`{s}`") }
 }
 
-/// Does this call need a person to say yes?
-pub fn needs_approval(mode: &str, rules: &Value, name: &str, args: &Value) -> bool {
-    if is_read(name) || mode == "yolo" {
-        return false;
-    }
-    if mode == "edits" && matches!(name, "write_file" | "edit_file") {
-        return false;
-    }
-    let cmd = args["command"].as_str().map(str::trim);
-    let allowed = rules.as_array().into_iter().flatten().any(|r| {
-        r["tool"].as_str() == Some(name) && match r.get("command").and_then(Value::as_str) {
-            None => true,
-            Some(c) => cmd == Some(c.trim()),
-        }
-    });
-    !allowed
-}
-
-fn always_options(name: &str, args: &Value) -> Vec<AlwaysOption> {
-    let mut v = Vec::new();
-    if name == "run_shell" {
-        if let Some(c) = args["command"].as_str() {
-            let c: String = c.trim().chars().take(80).collect();
-            v.push(AlwaysOption { scope: "command", label: format!("Always allow `{c}` in this session") });
-        }
-        v.push(AlwaysOption { scope: "tool", label: "Always allow shell commands in this session".into() });
-    } else {
-        v.push(AlwaysOption { scope: "tool", label: "Always allow file edits in this session".into() });
-    }
-    v
-}
-
-fn summary(host: &str, name: &str, args: &Value) -> String {
-    let a = |k: &str| args[k].as_str().unwrap_or("").to_string();
-    let first: String = a("command").lines().next().unwrap_or("").chars().take(160).collect();
-    match name {
-        "run_shell" => format!("Run `{first}` on {host}"),
-        "write_file" => format!("Write {} on {host}", a("path")),
-        "edit_file" => format!("Edit {} on {host}", a("path")),
-        other => format!("Use {other} on {host}"),
-    }
-}
-
 /// Run one agent tool call: approval (when the policy asks), then the computer.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tool(
@@ -453,36 +389,8 @@ pub async fn run_tool(
     let s = get(&mut tx, ctx.session_id).await.context("the agent session is gone")?;
     tx.commit().await?;
 
-    if needs_approval(&s.mode, &s.allow_rules, name, &args) {
-        let d = approvals::request(
-            st,
-            run,
-            owner,
-            run_id,
-            approvals::Request {
-                conversation_id: run.conversation_id,
-                tool: name.to_string(),
-                summary: summary(&s.host, name, &args),
-                arguments: args.clone(),
-                source: format!("agent:{}", s.host),
-                always: always_options(name, &args),
-            },
-        )
-        .await;
-        if !d.approved {
-            let why = d.reason.map(|r| format!(": {r}")).unwrap_or_default();
-            bail!("the user {} this action{why}", match d.outcome { "expired" => "did not answer", "cancelled" => "stopped", _ => "denied" });
-        }
-        if let Some(scope) = d.always.as_deref() {
-            let rule = match scope {
-                "command" => json!({ "tool": name, "command": args["command"].as_str().unwrap_or("").trim() }),
-                _ => json!({ "tool": name }),
-            };
-            let mut tx = db::tenant_tx(&st.db, owner).await?;
-            add_rule(&mut tx, s.id, &rule).await?;
-            tx.commit().await?;
-            st.events.publish(owner, "agent.updated", json!({ "session_id": s.id, "conversation_id": s.conversation_id }));
-        }
+    if !approvals::policy_authorized(owner, run_id) {
+        crate::tool_policy::authorize(st, run, owner, run_id, name, &args, &format!("agent:{}",s.host)).await?;
     }
 
     // Recheck the immutable project source after any approval wait.
@@ -582,36 +490,6 @@ pub fn is_valid_mode(m: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_policy_reads_free_writes_and_shell_ask() {
-        let none = json!([]);
-        assert!(!needs_approval("ask", &none, "read_file", &json!({})));
-        assert!(!needs_approval("ask", &none, "list_files", &json!({})));
-        assert!(!needs_approval("ask", &none, "search_files", &json!({})));
-        assert!(needs_approval("ask", &none, "write_file", &json!({})));
-        assert!(needs_approval("ask", &none, "edit_file", &json!({})));
-        assert!(needs_approval("ask", &none, "run_shell", &json!({ "command": "ls" })));
-    }
-
-    #[test]
-    fn looser_modes() {
-        let none = json!([]);
-        assert!(!needs_approval("edits", &none, "write_file", &json!({})));
-        assert!(needs_approval("edits", &none, "run_shell", &json!({ "command": "ls" })));
-        assert!(!needs_approval("yolo", &none, "run_shell", &json!({ "command": "rm -rf x" })));
-    }
-
-    #[test]
-    fn always_rules() {
-        let rules = json!([{ "tool": "run_shell", "command": "cargo test" }, { "tool": "edit_file" }]);
-        assert!(!needs_approval("ask", &rules, "run_shell", &json!({ "command": " cargo test " })));
-        assert!(needs_approval("ask", &rules, "run_shell", &json!({ "command": "cargo test; rm -rf /" })));
-        assert!(!needs_approval("ask", &rules, "edit_file", &json!({ "path": "a" })));
-        assert!(needs_approval("ask", &rules, "write_file", &json!({ "path": "a" })));
-        let any_shell = json!([{ "tool": "run_shell" }]);
-        assert!(!needs_approval("ask", &any_shell, "run_shell", &json!({ "command": "anything" })));
-    }
 
     #[test]
     fn clip_keeps_head_and_tail() {

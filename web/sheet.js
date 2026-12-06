@@ -1,4 +1,4 @@
-import { h } from './ui.js';
+import { h, confirmDialog, promptDialog } from './ui.js';
 import { clone, makeId } from './artifact-utils.js';
 
 export const SHEET_LIMITS = Object.freeze({ rows: 200, columns: 52, tabs: 20, cells: 10000 });
@@ -512,19 +512,18 @@ export class SheetEditor {
     this.render();
   }
 
-  renameTab() {
+  async renameTab() {
     const tab = this.activeTab();
-    const name = window.prompt('Tab name', tab.name)?.trim();
-    if (!name) return;
-    if (name.length > 80) return window.alert('Tab names are limited to 80 characters.');
+    const name = await promptDialog({ title: 'Rename tab', label: 'Tab name', value: tab.name, confirmLabel: 'Rename', maxLength: 80 });
+    if (!name || name === tab.name) return;
     tab.name = name;
     this.changed();
     this.render();
   }
 
-  deleteTab() {
+  async deleteTab() {
     const tab = this.activeTab();
-    if (!window.confirm(`Delete tab “${tab.name}” and its cells?`)) return;
+    if (!await confirmDialog({ title: `Delete tab “${tab.name}”?`, message: 'The tab and all its cells are removed from this artifact.', confirmLabel: 'Delete tab' })) return;
     this.document.tabs = this.document.tabs.filter((item) => item.id !== tab.id);
     this.document.active_tab = this.document.tabs[0].id;
     this.selected = 'A1';

@@ -27,6 +27,17 @@ use tokio_tungstenite::tungstenite::Message;
 pub const DEFAULT_CONFIG: &str = "/etc/sandboxd/config.toml";
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// The parent authenticates this pipe through OpenShell's gateway. No listening
+/// port or enrollment endpoint exists inside the workload.
+pub async fn stdio(cfg: config::Config, vmid: u32, hostname: String) -> Result<()> {
+    prepare_workspace(&cfg)?;
+    let rt = Arc::new(runtime::Runtime::new(cfg)?);
+    let io = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+    let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(io,
+        tokio_tungstenite::tungstenite::protocol::Role::Client, Some(net::ws_config())).await;
+    handshake_and_serve(ws, rt, vmid, &hostname).await
+}
+
 pub async fn run(cfg: config::Config, vmid: u32, hostname: String) -> Result<()> {
     prepare_workspace(&cfg)?;
     let rt = Arc::new(runtime::Runtime::new(cfg.clone())?);
@@ -69,7 +80,13 @@ pub async fn connect_once(cfg: &config::Config, rt: &Arc<runtime::Runtime>, vmid
         net::enroll(cfg, vmid, hostname).await.context("enrollment")?;
         tracing::info!("enrolled");
     }
-    let mut ws = net::dial(cfg, proto::CONNECT_PATH, true).await?;
+    let ws = net::dial(cfg, proto::CONNECT_PATH, true).await?;
+    handshake_and_serve(ws, rt.clone(), vmid, hostname).await
+}
+
+async fn handshake_and_serve<S>(mut ws: S, rt: Arc<runtime::Runtime>, vmid: u32, hostname: &str) -> Result<()>
+where S: futures_util::Stream<Item=Result<Message,tokio_tungstenite::tungstenite::Error>>
+    + futures_util::Sink<Message,Error=tokio_tungstenite::tungstenite::Error> + Unpin + Send + 'static {
     let hello = proto::Hello {
         protocol: proto::PROTOCOL_VERSION,
         vmid,

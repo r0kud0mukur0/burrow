@@ -96,6 +96,7 @@ pub struct Answer {
     /// One of the question's `always_options[].scope` (approve only).
     always: Option<String>,
     reason: Option<String>,
+    answer: Option<String>,
 }
 
 async fn device_label(st: &AppState, session_id: Uuid) -> Option<String> {
@@ -114,23 +115,27 @@ pub async fn answer_approval(
     Path((run_id, approval_id)): Path<(Uuid, Uuid)>,
     Json(b): Json<Answer>,
 ) -> ApiResult<StatusCode> {
-    let approved = match b.decision.as_str() {
-        "approve" | "approved" | "allow" => true,
-        "deny" | "denied" => false,
-        _ => return Err(ApiError::BadRequest("decision must be \"approve\" or \"deny\"".into())),
+    let (approved, outcome) = match b.decision.as_str() {
+        "approve" | "approved" | "allow" => (true, "approved"),
+        "deny" | "denied" => (false, "denied"),
+        "answer" => (false, "answered"),
+        "skip" => (false, "skipped"),
+        _ => return Err(ApiError::BadRequest("decision must be approve, deny, answer or skip".into())),
     };
     let by = device_label(&st, u.session_id).await.or_else(|| Some(u.user.name.clone()));
     let d = Decision {
         approved,
         always: if approved { b.always.filter(|s| !s.is_empty() && s != "once") } else { None },
-        outcome: if approved { "approved" } else { "denied" },
+        outcome,
         by,
         reason: b.reason.map(|r| r.chars().take(500).collect()).filter(|r: &String| !r.trim().is_empty()),
+        answer: b.answer.map(|s| s.trim().to_owned()),
     };
     match st.approvals.answer(u.user.id, run_id, approval_id, d) {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(AnswerError::NotFound) => Err(ApiError::Conflict("this approval was already answered, or it expired".into())),
         Err(AnswerError::BadScope) => Err(ApiError::BadRequest("always must be one of the offered always_options scopes".into())),
+        Err(AnswerError::BadAnswer) => Err(ApiError::BadRequest("Questions need an answer of 1–4000 characters or skip; an answer cannot approve an action.".into())),
     }
 }
 
@@ -237,14 +242,11 @@ pub async fn patch_session(
     Path(id): Path<Uuid>,
     Json(b): Json<PatchSession>,
 ) -> ApiResult<Json<Value>> {
+    if b.mode.is_some() {
+        return Err(ApiError::BadRequest("Session approval modes were replaced by Settings → Tool approvals; administrator policy applies to every tool call.".into()));
+    }
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     let s = agent::get(&mut tx, id).await?;
-    if let Some(m) = &b.mode {
-        if !agent::is_valid_mode(m) {
-            return Err(ApiError::BadRequest("mode must be ask, edits or yolo".into()));
-        }
-        agent::set_mode(&mut tx, id, m).await?;
-    }
     if b.clear_rules {
         agent::clear_rules(&mut tx, id).await?;
     }

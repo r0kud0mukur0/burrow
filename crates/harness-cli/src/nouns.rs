@@ -133,6 +133,20 @@ pub struct OptionFlags {
     /// Apply what was learned without asking first
     #[arg(long, action = clap::ArgAction::Set)]
     auto_apply: Option<bool>,
+    /// Summarise a long chat when it fills this percent of the model's context (30-95), or "default"
+    #[arg(long)]
+    compact_at: Option<String>,
+    /// Save details for later to (project) memory while summarising
+    #[arg(long, action = clap::ArgAction::Set)]
+    compact_memories: Option<bool>,
+}
+
+fn compact_percent(raw: &str) -> Result<Option<f64>, String> {
+    let t = raw.trim().trim_end_matches('%');
+    if t.eq_ignore_ascii_case("default") { return Ok(None); }
+    let n: f64 = t.parse().map_err(|_| "give a percent from 30 to 95, or default".to_string())?;
+    if !(30.0..=95.0).contains(&n) { return Err("give a percent from 30 to 95, or default".into()); }
+    Ok(Some((n / 100.0 * 100.0).round() / 100.0))
 }
 
 pub async fn memory(c: &Client, cmd: MemoryCmd) -> anyhow::Result<()> {
@@ -148,8 +162,14 @@ pub async fn memory(c: &Client, cmd: MemoryCmd) -> anyhow::Result<()> {
                     body[k] = json!(v);
                 }
             }
+            if let Some(raw) = f.compact_at.as_deref() {
+                body["compact_at"] = json!(compact_percent(raw).map_err(|e| output::usage(&e))?);
+            }
+            if let Some(v) = f.compact_memories {
+                body["compact_memories"] = json!(v);
+            }
             if body.as_object().is_some_and(|o| o.is_empty()) {
-                return Err(output::usage("nothing to change: give --memory, --review or --auto-apply (true or false)"));
+                return Err(output::usage("nothing to change: give --memory, --review, --auto-apply, --compact-memories (true or false) or --compact-at"));
             }
             let v = c.call(Method::PATCH, "/v1/learning/settings", Some(&body)).await?;
             emit(&v);
@@ -227,6 +247,23 @@ pub enum ProjectCmd {
     Codebase(ProjectCodebase),
     /// Skills and connectors this project can use.
     Integrations { project: String },
+    /// The documents Burrow keeps current in a project.
+    #[command(subcommand)]
+    Documents(ProjectDocuments),
+}
+
+#[derive(Subcommand)]
+pub enum ProjectDocuments {
+    /// Show a project's document set.
+    Get { project: String },
+    /// Use Burrow's standard set (README, PRD, TRD, app flow, decisions, build).
+    Standard { project: String },
+    /// Manage no documents in this project.
+    Off { project: String },
+    /// Use your own list: one "path: what it holds" per line, from --file (or - for stdin).
+    Custom { project: String, #[arg(long)] file: std::path::PathBuf },
+    /// Document set for new projects: standard or off.
+    Default { #[arg(value_parser = ["standard", "off"])] mode: String },
 }
 
 #[derive(Subcommand)]
@@ -285,6 +322,34 @@ pub async fn project(c: &Client, cmd: ProjectCmd) -> anyhow::Result<()> {
                 ProjectInstructions::Clear { project } => context::Instructions::Clear { project: Some(p(project).await?) },
             };
             context::instructions(c, cmd, json_out).await
+        }
+        ProjectCmd::Documents(d) => {
+            let set = |project: String, body: Value| async move {
+                let id = resolve::project(c, &project).await?;
+                let cur = c.get(&format!("/v1/projects/{id}")).await?;
+                let rev = cur["revision"].as_i64().unwrap_or(0);
+                let out = c.call(reqwest::Method::PATCH, &format!("/v1/projects/{id}"), Some(&json!({"expected_revision": rev, "document_set": body}))).await?;
+                anyhow::Ok(out["document_set"].clone())
+            };
+            let value = match d {
+                ProjectDocuments::Get { project } => {
+                    let id = p(project).await?;
+                    c.get(&format!("/v1/projects/{id}")).await?["document_set"].clone()
+                }
+                ProjectDocuments::Standard { project } => set(project, json!({"mode": "standard"})).await?,
+                ProjectDocuments::Off { project } => set(project, json!({"mode": "off"})).await?,
+                ProjectDocuments::Custom { project, file } => {
+                    let text = if file.as_os_str() == "-" { std::io::read_to_string(std::io::stdin())? } else { std::fs::read_to_string(&file)? };
+                    let documents: Vec<Value> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| match l.split_once(':') {
+                        Some((path, what)) if !path.trim().is_empty() => json!({"path": path.trim(), "purpose": what.trim()}),
+                        _ => json!({"path": l, "purpose": ""}),
+                    }).collect();
+                    set(project, json!({"mode": "custom", "documents": documents})).await?
+                }
+                ProjectDocuments::Default { mode } => c.call(reqwest::Method::PUT, "/v1/me/instructions", Some(&json!({"new_project_documents": mode}))).await?,
+            };
+            if json_out { println!("{}", serde_json::to_string(&value)?); } else { output::human(&value); }
+            Ok(())
         }
         ProjectCmd::Knowledge(k) => {
             let cmd = match k {

@@ -84,7 +84,7 @@ pub(crate) async fn state(pool: sqlx::PgPool, base: String) -> AppState {
         login_throttle: Default::default(),
         runs: Default::default(),
         engine_slots: crate::engine_sched::Scheduler::new(1),
-        learning,
+        learning, whatsapp: Default::default(),
         advisor: Default::default(),
         autonomy,
         captures: Default::default(),
@@ -198,7 +198,7 @@ async fn model_calls(
                                 always: None,
                                 outcome: "approved",
                                 by: None,
-                                reason: None
+                                reason: None, answer: None,
                             }
                         )
                         .is_err()
@@ -213,7 +213,7 @@ async fn model_calls(
                             always: None,
                             outcome: if approve { "approved" } else { "denied" },
                             by: Some("QA".into()),
-                            reason: None,
+                            reason: None, answer: None,
                         },
                     )
                     .unwrap();

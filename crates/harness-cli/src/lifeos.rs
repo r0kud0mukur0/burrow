@@ -179,6 +179,8 @@ pub enum Memory {
     Archive { id: String },
     /// Bring back an archived or removed memory.
     Restore { id: String },
+    /// Move a memory into a project (seen only in that project's chats), or back to global.
+    Move { id: String, #[arg(long, required_unless_present = "global", conflicts_with = "global")] project: Option<String>, #[arg(long)] global: bool },
     /// Remove a memory (can be undone with restore).
     ///
     /// Remove (undoable); does not erase original source records.
@@ -241,6 +243,30 @@ pub enum Skill {
     Change { id: String },
     /// Undo one change to a skill.
     Rollback { id: String, #[arg(long)] yes: bool },
+    /// Skills grouped by tool (Stripe, Twilio ...), on everywhere or only in chosen projects.
+    #[command(subcommand)]
+    Groups(Groups),
+    /// Put a skill in a tool group, or take it out with --none.
+    SetGroup { name: String, #[arg(required_unless_present = "none", conflicts_with = "none")] group: Option<String>, #[arg(long)] none: bool },
+}
+#[derive(Subcommand)]
+pub enum Groups {
+    /// List tool groups with their skills and where they are on.
+    List,
+    /// Put ungrouped skills into groups by tool. New groups start on everywhere.
+    Auto,
+    /// Turn a group on everywhere.
+    On { key: String },
+    /// Turn a group off everywhere except the given projects (ids, comma-separated).
+    Off { key: String, #[arg(long, value_delimiter = ',')] projects: Vec<String> },
+    /// Rename a group or set the words that show the tool is in use.
+    Edit { key: String, #[arg(long)] name: Option<String>, #[arg(long, value_delimiter = ',')] keywords: Option<Vec<String>> },
+    /// Suggestions to turn a group on for a project where a chat used the tool.
+    Suggestions { #[arg(long, value_parser = ["pending", "accepted", "dismissed"])] status: Option<String>, #[arg(long)] project: Option<String> },
+    /// Turn the suggested group on for that project.
+    Accept { id: String },
+    /// Dismiss a suggestion (it is not made again for that project).
+    Dismiss { id: String },
 }
 
 pub enum Command { Plan(Plan), Criteria(Criteria), Capture(Capture), Feedback(Feedback), Memory(Memory), Learning(Learning), Skill(Skill) }
@@ -317,6 +343,7 @@ pub async fn run(c: &Client, command: Command, machine: bool) -> anyhow::Result<
             Memory::Validity{id,from,until,clear_from,clear_until}=>{let mut b=json!({});if let Some(v)=from{b["valid_from"]=json!(v);}if let Some(v)=until{b["valid_until"]=json!(v);}if clear_from{b["valid_from"]=Value::Null;}if clear_until{b["valid_until"]=Value::Null;}if b==json!({}){bail!("set --from/--until or --clear-from/--clear-until; start inclusive, end exclusive");}mutate(c,Method::PATCH,&format!("/v1/memory/{}",segment(&id)?),Some(&b)).await?},
             Memory::Archive{id}=>mutate(c,Method::PATCH,&format!("/v1/memory/{}",segment(&id)?),Some(&json!({"status":"archived"}))).await?,
             Memory::Restore{id}=>mutate(c,Method::PATCH,&format!("/v1/memory/{}",segment(&id)?),Some(&json!({"status":"active"}))).await?,
+            Memory::Move{id,project,global:_}=>{let p=match project{Some(p)=>json!(p),None=>Value::Null};mutate(c,Method::PATCH,&format!("/v1/memory/{}",segment(&id)?),Some(&json!({"project_id":p}))).await?},
             Memory::Remove{id,yes}=>{confirm("Remove this memory (undoable through its learning card)? Original sources remain.",yes)?;c.delete(&format!("/v1/memory/{}",segment(&id)?),None).await?},
             Memory::Forget{id,yes}=>{confirm(FORGET_SCOPE,yes)?;c.delete(&format!("/v1/memory/{}?permanent=true",segment(&id)?),None).await?},
             Memory::Export=>c.get("/v1/memory/export").await?,
@@ -338,6 +365,23 @@ pub async fn run(c: &Client, command: Command, machine: bool) -> anyhow::Result<
             Skill::Delete{name,yes}=>{confirm("Delete this skill?",yes)?;c.delete(&format!("/v1/skills/{}",segment(&name)?),None).await?},
             Skill::Ledger{name}=>c.get(&if let Some(name)=name{format!("/v1/skills/{}/ledger",segment(&name)?)}else{"/v1/skills/ledger".into()}).await?,
             Skill::Change{id}=>c.get(&format!("/v1/skills/ledger/{}",segment(&id)?)).await?,
+            Skill::SetGroup{name,group,none:_}=>mutate(c,Method::PUT,&format!("/v1/skills/{}/group",segment(&name)?),Some(&json!({"group":group}))).await?,
+            Skill::Groups(g)=>match g {
+                Groups::List=>c.get("/v1/skills/groups").await?,
+                Groups::Auto=>c.post("/v1/skills/groups/auto",&json!({})).await?,
+                Groups::On{key}=>mutate(c,Method::PUT,&format!("/v1/skills/groups/{}",segment(&key)?),Some(&json!({"everywhere":true}))).await?,
+                Groups::Off{key,projects}=>mutate(c,Method::PUT,&format!("/v1/skills/groups/{}",segment(&key)?),Some(&json!({"everywhere":false,"project_ids":projects}))).await?,
+                Groups::Edit{key,name,keywords}=>{
+                    let current=c.get("/v1/skills/groups").await?;
+                    let g=current["data"].as_array().and_then(|a|a.iter().find(|g|g["key"]==json!(key))).cloned().ok_or_else(||anyhow::anyhow!("no group {key}"))?;
+                    let mut b=json!({"everywhere":g["everywhere"],"project_ids":g["project_ids"]});
+                    if let Some(n)=name{b["name"]=json!(n);} if let Some(k)=keywords{b["keywords"]=json!(k);}
+                    mutate(c,Method::PUT,&format!("/v1/skills/groups/{}",segment(&key)?),Some(&b)).await?
+                },
+                Groups::Suggestions{status,project}=>c.get(&query("/v1/skills/groups/suggestions",&[("status",status),("project",project)])).await?,
+                Groups::Accept{id}=>c.post(&format!("/v1/skills/groups/suggestions/{}/accept",segment(&id)?),&json!({})).await?,
+                Groups::Dismiss{id}=>c.post(&format!("/v1/skills/groups/suggestions/{}/dismiss",segment(&id)?),&json!({})).await?,
+            },
             Skill::Rollback{id,yes}=>{confirm("Roll back this skill change? A reverted create removes the skill.",yes)?;c.post(&format!("/v1/skills/ledger/{}/rollback",segment(&id)?),&json!({})).await?},
         },
     };

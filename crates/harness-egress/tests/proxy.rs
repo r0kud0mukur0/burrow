@@ -83,6 +83,31 @@ fn allow(p: &str) -> Rule {
 }
 
 #[tokio::test]
+async fn authenticated_proxy_challenges_browsers_and_strips_credentials() {
+    struct Auth(u16);
+    impl PolicySource for Auth {
+        fn requires_authentication(&self)->bool {true}
+        async fn policy_for(&self,_:IpAddr)->Option<ClientPolicy>{None}
+        async fn policy_for_authenticated(&self,_:IpAddr,auth:Option<&str>)->Option<ClientPolicy>{
+            if auth!=Some("Basic dXNlcjp0ZXN0") {return None;}
+            let mut p=ClientPolicy::new("owner",Mode::Allowlist,vec![allow("127.0.0.1")]);p.ports=vec![self.0];Some(p)
+        }
+        fn record(&self,_:LogEntry){}
+    }
+    let port=upstream().await;
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+    tokio::spawn(Proxy::new(ProxyConfig{allow_private_destinations:true,..Default::default()},Arc::new(Auth(port))).serve(listener));
+    let request=|auth:&str|format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n");
+    let unauthenticated=send(address,&request("")).await;
+    assert!(unauthenticated.starts_with("HTTP/1.1 407"));
+    assert!(unauthenticated.contains("Proxy-Authenticate: Basic"));
+    let valid=send(address,&request("Proxy-Authorization: Basic dXNlcjp0ZXN0\r\n")).await;
+    assert!(valid.starts_with("HTTP/1.1 200") && valid.contains("proxyauth=false"));
+    let duplicate=send(address,&request("Proxy-Authorization: Basic dXNlcjp0ZXN0\r\nProxy-Authorization: fake\r\n")).await;
+    assert!(duplicate.starts_with("HTTP/1.1 400"));
+}
+
+#[tokio::test]
 async fn provider_bridge_is_one_fixed_request_not_a_private_tunnel() {
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address=listener.local_addr().unwrap();

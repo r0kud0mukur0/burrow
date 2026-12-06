@@ -131,7 +131,7 @@ async fn model_discovery_releases_conversation_transaction_and_presets_reach_eng
 }
 
 #[tokio::test]
-async fn preset_parameter_setup_obeys_stop_and_deadline() {
+async fn conversation_setup_obeys_stop_and_deadline() {
     let Some(h) = start().await else { return };
     let (user, _) = account(&h, "user").await;
     for stop in [false, true] {
@@ -152,19 +152,31 @@ async fn preset_parameter_setup_obeys_stop_and_deadline() {
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE 'SELECT params FROM conversations%'")
+                let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE '%conversations%'")
                     .bind(&h.schema).fetch_one(&h.db).await.unwrap();
                 if waiting > 0 { break; }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("run did not reach preset setup");
+        }).await.expect("run did not reach conversation setup");
         if stop { assert!(h.state.runs.cancel(rid, user.id)); }
+        // Conversation-based RLS also checks this table when saving messages.
+        // Observe setup cancellation reaching persistence before releasing the
+        // table lock; completion itself cannot be saved while all reads are locked.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let saving: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock' AND query LIKE 'UPDATE messages SET content%'")
+                    .bind(&h.schema).fetch_one(&h.db).await.unwrap();
+                if saving > 0 { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("conversation setup ignored Stop/deadline");
+        assert!(h.mock.chat_calls.lock().unwrap().is_empty());
+        lock.rollback().await.unwrap();
         let out = tokio::time::timeout(Duration::from_secs(2), rx).await.expect("preset setup ignored Stop/deadline").unwrap();
         assert_eq!(out.status, if stop { "cancelled" } else { "failed" });
         assert_eq!(out.tokens, 0);
         assert_eq!(h.state.engine_slots.available_permits(), 1);
         assert!(h.mock.chat_calls.lock().unwrap().is_empty());
-        lock.rollback().await.unwrap();
     }
     h.cleanup().await;
 }

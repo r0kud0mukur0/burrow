@@ -267,6 +267,53 @@ export async function uploadFile(file, { knowledgeId, signal, opaque = false } =
   return data;
 }
 
+/** POST a raw body (e.g. an image or video) with its own Content-Type. Returns parsed JSON. */
+export async function postRaw(path, body, contentType, { signal } = {}) {
+  const account = getToken();
+  let response;
+  try {
+    response = await fetch(path, {
+      method: 'POST', headers: { Accept: 'application/json', 'Content-Type': contentType, ...authHeaders() }, body, signal: accountSignal(signal),
+    });
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw error;
+    throw networkError();
+  }
+  if (account !== getToken()) throw new DOMException('Account changed', 'AbortError');
+  if (response.status === 401) throw signedOut();
+  if (!response.ok) throw await errorFromResponse(response);
+  return response.json();
+}
+
+/** Authenticated GET of a same-origin API path as a Blob (e.g. a picture to show), at most `limit` bytes. */
+export async function fetchBlob(path, { signal, limit = 25 * 1024 * 1024 } = {}) {
+  const account = getToken();
+  if (!String(path).startsWith('/v1/')) throw new ApiError('Not an API path.');
+  let response;
+  try {
+    response = await fetch(path, { headers: authHeaders(), signal: accountSignal(signal), redirect: 'error' });
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw error;
+    throw networkError();
+  }
+  if (account !== getToken()) throw new DOMException('Account changed', 'AbortError');
+  if (response.status === 401) throw signedOut();
+  if (!response.ok) throw await errorFromResponse(response);
+  const blob = await response.blob();
+  if (blob.size > limit) throw new ApiError('Download is too large.');
+  return blob;
+}
+
+/** A Blob as a data: URL (the page's CSP allows data: images, not blob:). */
+export function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error || new ApiError('Could not read the picture.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 /** Bounded authenticated download; never follow storage/provider URLs. */
 export async function downloadFile(id, { signal } = {}) {
   const account = getToken();

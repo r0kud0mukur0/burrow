@@ -26,6 +26,8 @@ pub struct Entry {
     pub source_run_id: Option<Uuid>,
     pub source_capture_id: Option<Uuid>,
     pub source_feedback_id: Option<Uuid>,
+    /// Set for a project memory: only that project's chats see it.
+    pub project_id: Option<Uuid>,
     pub valid_from: Option<DateTime<Utc>>,
     pub valid_until: Option<DateTime<Utc>>,
     pub tainted: bool,
@@ -36,7 +38,7 @@ pub struct Entry {
     pub updated_at: DateTime<Utc>,
 }
 
-const COLS: &str = "id, store, content, status, origin, source_conversation_id, source_run_id, source_capture_id, source_feedback_id, \
+const COLS: &str = "id, store, content, status, origin, source_conversation_id, source_run_id, source_capture_id, source_feedback_id, project_id, \
                     valid_from, valid_until, tainted, taint_reasons, use_count, last_used_at, created_at, updated_at";
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +63,8 @@ pub struct Provenance {
     pub run_id: Option<Uuid>,
     pub capture_id: Option<Uuid>,
     pub feedback_id: Option<Uuid>,
+    /// A project memory, seen only in that project's chats.
+    pub project_id: Option<Uuid>,
     pub tainted: bool,
     pub taint_reasons: Vec<String>,
 }
@@ -99,14 +103,20 @@ pub fn norm(s: &str) -> String {
 }
 
 pub async fn list(tx: &mut Tx, store: Option<&str>, status: Option<&str>, q: Option<&str>) -> sqlx::Result<Vec<Entry>> {
+    list_in(tx, store, status, q, None).await
+}
+
+/// [`list`] limited to one project's memories when `project` is given.
+pub async fn list_in(tx: &mut Tx, store: Option<&str>, status: Option<&str>, q: Option<&str>, project: Option<Uuid>) -> sqlx::Result<Vec<Entry>> {
     let sql = format!(
         "SELECT {COLS} FROM memory_entries
          WHERE ($1::text IS NULL OR store = $1)
            AND (($2::text IS NULL AND status <> 'removed') OR status = $2)
            AND ($3::text IS NULL OR search @@ websearch_to_tsquery('english', $3) OR content ILIKE '%' || $3 || '%')
+           AND ($4::uuid IS NULL OR project_id = $4)
          ORDER BY store, created_at"
     );
-    sqlx::query_as(&sql).bind(store).bind(status).bind(q).fetch_all(&mut **tx).await
+    sqlx::query_as(&sql).bind(store).bind(status).bind(q).bind(project).fetch_all(&mut **tx).await
 }
 
 pub async fn get(tx: &mut Tx, id: Uuid) -> sqlx::Result<Entry> {
@@ -139,8 +149,8 @@ pub async fn find_duplicate(tx: &mut Tx, store: &str, content: &str) -> sqlx::Re
 
 pub async fn insert(tx: &mut Tx, owner: Uuid, store: &str, content: &str, p: &Provenance) -> sqlx::Result<Entry> {
     let sql = format!(
-        "INSERT INTO memory_entries (id, owner_id, store, content, origin, source_conversation_id, source_run_id, source_capture_id, source_feedback_id, tainted, taint_reasons)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {COLS}"
+        "INSERT INTO memory_entries (id, owner_id, store, content, origin, source_conversation_id, source_run_id, source_capture_id, source_feedback_id, tainted, taint_reasons, project_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING {COLS}"
     );
     sqlx::query_as(&sql)
         .bind(new_id())
@@ -154,6 +164,7 @@ pub async fn insert(tx: &mut Tx, owner: Uuid, store: &str, content: &str, p: &Pr
         .bind(p.feedback_id)
         .bind(p.tainted)
         .bind(json!(p.taint_reasons))
+        .bind(p.project_id)
         .fetch_one(&mut **tx)
         .await
 }
@@ -277,15 +288,18 @@ pub async fn search_cards(tx: &mut Tx, store: Option<&str>, q: Option<&str>, lim
 }
 
 /// Active entries ranked for a prompt: every `user` entry first (the profile is
-/// always relevant), then `memory` entries by text relevance to `query`, then
-/// by recency of use. Callers cut the list to their budget.
-pub async fn ranked(tx: &mut Tx, query: &str) -> sqlx::Result<Vec<Entry>> {
+/// always relevant), then this project's memories, then `memory` entries by
+/// text relevance to `query`, then by recency of use. Memories of other
+/// projects are left out. Callers cut the list to their budget.
+pub async fn ranked(tx: &mut Tx, query: &str, project: Option<Uuid>) -> sqlx::Result<Vec<Entry>> {
     let sql = format!(
         "SELECT {COLS} FROM memory_entries
          WHERE status = 'active'
            AND (valid_from IS NULL OR valid_from <= now())
            AND (valid_until IS NULL OR valid_until > now())
+           AND (project_id IS NULL OR project_id = $2)
          ORDER BY (store = 'user') DESC,
+                  (project_id IS NOT NULL) DESC,
                   ts_rank(search, websearch_to_tsquery('english', $1)) DESC,
                   coalesce(last_used_at, created_at) DESC
          LIMIT 200"
@@ -298,7 +312,7 @@ pub async fn ranked(tx: &mut Tx, query: &str) -> sqlx::Result<Vec<Entry>> {
         .map(str::to_lowercase)
         .collect();
     let q = terms.join(" or ");
-    sqlx::query_as(&sql).bind(q).fetch_all(&mut **tx).await
+    sqlx::query_as(&sql).bind(q).bind(project).fetch_all(&mut **tx).await
 }
 
 pub async fn mark_used(tx: &mut Tx, ids: &[Uuid]) -> sqlx::Result<()> {
@@ -371,6 +385,7 @@ mod tests {
             source_run_id: None,
             source_capture_id: None,
             source_feedback_id: None,
+            project_id: None,
             valid_from: None,
             valid_until: None,
             tainted: false,

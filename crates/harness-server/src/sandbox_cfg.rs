@@ -79,8 +79,16 @@ pub struct SandboxExt {
 
 impl SandboxExt {
     /// Environment for commands run in a sandbox: the egress proxy, when there is one.
-    pub fn exec_env(&self) -> Vec<(String, String)> {
-        if self.egress.is_some() { harness_egress::proxy_env(&self.settings.egress_proxy_url) } else { Vec::new() }
+    pub fn exec_env(&self, owner: uuid::Uuid) -> Vec<(String, String)> {
+        if self.egress.is_none() { return Vec::new(); }
+        let mut proxy = self.settings.egress_proxy_url.clone();
+        if std::env::var("HARNESS_WORKSPACE_BACKEND").as_deref() == Ok("openshell") {
+            let Some(sealer) = &self.sealer else { return Vec::new() };
+            let Ok(mut url) = url::Url::parse(&proxy) else { return Vec::new() };
+            if url.set_username(&owner.to_string()).is_err() || url.set_password(Some(&sealer.proxy_token(owner))).is_err() { return Vec::new(); }
+            proxy = url.to_string();
+        }
+        harness_egress::proxy_env(&proxy)
     }
 
     pub fn invalidate_egress(&self) {

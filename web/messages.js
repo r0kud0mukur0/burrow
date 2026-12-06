@@ -1,10 +1,38 @@
 import { request } from './api.js';
 import { renderMarkdown } from './markdown.js';
-import { h, toast, copyText, shortHost, modelLabel } from './ui.js';
+import { h, icon, shortHost, modelLabel } from './ui.js';
+import { copyFeedbackMarkup, copyWithFeedback, handleCodeCopy } from './copy-feedback.js';
 import { openFeedback } from './lifeos.js';
 import { cardNode } from './learning.js';
 import { attachmentChips } from './files.js';
-import { askAdvisor } from './advisor.js';
+import { askAdvisor, advisorKnownOff } from './advisor.js';
+
+export function elapsedLabel(start, now = Date.now()) {
+  const seconds = Math.max(0, Math.floor((now - start) / 1000));
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+export function thinkingPreview(message) {
+  if (message.status !== 'streaming') return '';
+  const text = Array.from((message.liveThinking || message.thinking || '').trim());
+  return text.length > 2000 ? `…${text.slice(-2000).join('')}` : text.join('');
+}
+
+export function answerParts(message) {
+  const content = message.content || '';
+  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : Array.isArray(message.tool_calls?.calls) ? message.tool_calls.calls : [];
+  const offsets = [message.progressEnd, ...calls.map(call => call.progress_end)];
+  const end = Math.max(0, ...offsets.filter(value => Number.isInteger(value) && value >= 0 && value <= content.length));
+  if (message.status !== 'done') return { progress: content, final: '' };
+  return { progress: content.slice(0, end), final: content.slice(end) };
+}
+
+export function renderAnswer(message) {
+  const parts = answerParts(message);
+  const progress = parts.progress.trim() ? `<section class="answer-progress" aria-label="Progress updates"><div class="answer-phase-label">Progress updates</div>${renderMarkdown(parts.progress)}</section>` : '';
+  const final = parts.final.trim() ? `<section class="answer-final" aria-label="Answer">${progress ? '<div class="answer-phase-label">Final answer</div>' : ''}${renderMarkdown(parts.final)}</section>` : '';
+  return progress + final;
+}
 
 export class MessageView {
   constructor(chat) {
@@ -15,6 +43,18 @@ export class MessageView {
     this.jumpEl = chat.jumpEl;
     this.inputEl = chat.inputEl;
     this.programmaticScrollTop = null;
+    // Open/closed state the user chose for a <details> (thinking, tool output,
+    // subagents, learned cards). Stream ticks and background events rebuild the
+    // message nodes; without this they would snap back to their defaults.
+    this.detailsState = new Map();
+    this.listEl.addEventListener('click', (event) => {
+      const summary = event.target.closest('summary');
+      const details = summary?.parentElement;
+      if (!details || details.tagName !== 'DETAILS' || !this.listEl.contains(details) || event.target.closest('button, a')) return;
+      const key = this.detailsKey(details);
+      // The click runs before the element toggles.
+      if (key) this.detailsState.set(key, !details.open);
+    }, true);
     if (typeof ResizeObserver === 'function') {
       this.resizeObserver = new ResizeObserver(() => this.scrollToBottom());
       this.resizeObserver.observe(this.listEl);
@@ -25,10 +65,29 @@ export class MessageView {
   renderMessages() {
     const chat = this.chat;
     const scrollTop = this.messagesEl.scrollTop;
+    // A message being edited survives the rebuild (learning events and run
+    // updates re-render the whole list): keep its text, caret and focus.
+    const editing = chat.editingId ? this.listEl.querySelector(`[data-message-id="${cssEscape(chat.editingId)}"] textarea`) : null;
+    const draft = editing ? {
+      value: editing.value, focused: document.activeElement === editing,
+      start: editing.selectionStart, end: editing.selectionEnd, scroll: editing.scrollTop,
+    } : null;
     this.listEl.replaceChildren();
     this.cardsByMessage = chat.learnedByMessage ? chat.learnedByMessage() : new Map();
     for (const message of chat.messages) {
       this.listEl.append(this.messageNode(message));
+    }
+    this.restoreDetails(this.listEl);
+    if (draft) {
+      const textarea = this.listEl.querySelector(`[data-message-id="${cssEscape(chat.editingId)}"] textarea`);
+      if (textarea) {
+        textarea.value = draft.value;
+        textarea.scrollTop = draft.scroll;
+        if (draft.focused) {
+          textarea.focus({ preventScroll: true });
+          textarea.setSelectionRange(draft.start, draft.end);
+        }
+      }
     }
     this.emptyEl.hidden = chat.messages.length > 0;
     if (chat.stick) {
@@ -36,6 +95,21 @@ export class MessageView {
     } else {
       this.setScrollTop(scrollTop);
       this.updateJump();
+    }
+  }
+
+  detailsKey(details) {
+    const message = details.closest('[data-message-id]');
+    if (!message) return null;
+    const same = [...message.querySelectorAll('details')].filter((node) => node.className === details.className);
+    return `${message.dataset.messageId}|${details.className}|${same.indexOf(details)}`;
+  }
+
+  restoreDetails(root) {
+    if (!this.detailsState.size) return;
+    for (const details of root.querySelectorAll('details')) {
+      const key = this.detailsKey(details);
+      if (key && this.detailsState.has(key)) details.open = this.detailsState.get(key);
     }
   }
 
@@ -61,8 +135,8 @@ export class MessageView {
       node.append(h('div', { class: 'user-bubble', text: message.content || '' }));
     }
     node.append(h('div', { class: 'message-actions' },
-      h('button', { class: 'action-btn', type: 'button', dataset: { action: 'copy' }, text: 'Copy' }),
-      h('button', { class: 'action-btn', type: 'button', dataset: { action: 'edit' }, text: 'Edit', disabled: chat.streaming }),
+      h('button', { class: 'action-btn copy-feedback', type: 'button', 'aria-label': 'Copy message', title: 'Copy message', dataset: { action: 'copy' }, html: copyFeedbackMarkup }),
+      h('button', { class: 'action-btn', type: 'button', 'aria-label': 'Edit', title: 'Edit', dataset: { action: 'edit' }, disabled: chat.streaming }, icon('compose', 16)),
     ));
     const siblings = this.siblingNode(message);
     if (siblings) node.append(siblings);
@@ -77,24 +151,16 @@ export class MessageView {
       h('span', { class: 'msg-model', text: modelLabel(message.model || chat.model) }),
     ));
 
-    if (message.thinking) {
-      node.append(h('details', { class: 'thinking' },
-        h('summary', { text: this.thinkingLabel(message) }),
-        h('div', { class: 'thinking-body', text: message.thinking }),
-      ));
-    }
-
     const tools = h('div', { class: 'tools' });
     this.fillTools(tools, message);
     node.append(tools);
 
-    node.append(h('div', { class: 'answer', 'aria-live': 'polite', html: renderMarkdown(message.content || '') }));
+    node.append(h('div', { class: 'answer', 'aria-live': 'polite', html: renderAnswer(message) }));
+    const thinking = this.thinkingNode(message);
+    if (thinking) node.append(thinking);
 
-    const typing = h('div', { class: 'typing' },
-      h('span', { class: 'spinner' }),
-      h('span', { text: 'Writing…' }),
-    );
-    typing.hidden = !(message.status === 'streaming' && !message.content && !this.toolsFor(message).length);
+    const typing = h('div', { class: 'typing' });
+    this.fillProgress(typing, message);
     node.append(typing);
 
     const sources = h('div', { class: 'sources' });
@@ -111,10 +177,10 @@ export class MessageView {
     node.append(status);
 
     node.append(h('div', { class: 'message-actions' },
-      h('button', { class: 'action-btn', type: 'button', dataset: { action: 'copy' }, text: 'Copy' }),
-      h('button', { class: 'action-btn', type: 'button', dataset: { action: 'regenerate' }, text: 'Regenerate', disabled: chat.streaming }),
-      message.status === 'done' ? h('button', { class: 'action-btn', type: 'button', dataset: { action: 'feedback' }, text: 'Feedback' }) : null,
-      message.status === 'done' ? h('button', { class: 'action-btn', type: 'button', dataset: { action: 'advisor' }, text: 'Ask advisor' }) : null,
+      h('button', { class: 'action-btn copy-feedback', type: 'button', 'aria-label': 'Copy message', title: 'Copy message', dataset: { action: 'copy' }, html: copyFeedbackMarkup }),
+      h('button', { class: 'action-btn', type: 'button', 'aria-label': 'Regenerate', title: 'Regenerate', dataset: { action: 'regenerate' }, disabled: chat.streaming }, icon('regenerate', 16)),
+      message.status === 'done' ? h('button', { class: 'action-btn', type: 'button', 'aria-label': 'Feedback', title: 'Feedback', dataset: { action: 'feedback' } }, icon('feedback', 16)) : null,
+      message.status === 'done' && !advisorKnownOff() ? h('button', { class: 'action-btn', type: 'button', 'aria-label': 'Ask advisor', title: 'Ask advisor', dataset: { action: 'advisor' } }, icon('person', 16)) : null,
     ));
     const siblings = this.siblingNode(message);
     if (siblings) node.append(siblings);
@@ -151,6 +217,7 @@ export class MessageView {
   toolLabel(tool) {
     const args = tool.args && typeof tool.args === 'object' ? tool.args : {};
     switch (tool.name) {
+      case 'ask_user': return tool.done ? 'Asked a question' : 'Waiting for your answer';
       case 'web_search': return `Searching the web: ${args.query || ''}`;
       case 'fetch_url': return `Reading ${args.url || ''}`;
       case 'run_shell': return args.command ? `$ ${String(args.command).split('\n')[0]}` : 'Running a command';
@@ -164,6 +231,7 @@ export class MessageView {
       case 'code_mode': return 'Running a tool program';
       case 'skill_view': return `Reading skill ${args.name || ''}`;
       case 'skill_manage': return `Updating skill ${args.name || ''}`;
+      case 'delegate_agent': return `Delegating to ${args.role || args.provider || 'a helper'}`;
       case 'delegate_task': {
         const n = Array.isArray(args.tasks) ? args.tasks.length : 1;
         return n === 1 ? 'Delegating to a subagent' : `Delegating to ${n} subagents`;
@@ -180,28 +248,33 @@ export class MessageView {
     }
   }
 
-  thinkingLabel(message) {
-    if (message.status === 'streaming') {
-      if (this.chat.thinkingStartedAt) {
-        const seconds = Math.max(0, Math.round((Date.now() - this.chat.thinkingStartedAt) / 1000));
-        return `Thinking… ${seconds}s`;
-      }
-      return 'Thinking…';
-    }
-    const seconds = this.chat.thinkingSeconds.get(message.id);
-    if (seconds != null) return `Thought for ${Math.round(seconds)} s`;
-    return 'Thoughts';
+  thinkingNode(message) {
+    const text = thinkingPreview(message);
+    if (!text) return null;
+    return h('section', { class: 'thinking live-thinking', 'aria-label': 'Live thinking' },
+      h('div', { class: 'thinking-label', text: message.liveThinkingActive ? 'Thinking…' : 'Latest thinking' }),
+      h('div', { class: 'thinking-body', text }));
   }
 
   fillTools(container, message) {
     const tools = this.toolsFor(message);
     container.replaceChildren();
     container.hidden = tools.length === 0;
+    let activity = container;
+    // Keep the full trail behind a disclosure; summarize failures without hiding their count.
+    if (tools.length >= 4) {
+      activity = h('div', { class: 'tool-history-body' });
+      container.append(h('details', { class: 'tool-history' },
+        h('summary', {}, h('span', { class: 'tool-history-count', text: `${tools.filter(t => t.done).length}/${tools.length} steps${tools.some(t => t.done && !t.ok) ? ` · ${tools.filter(t => t.done && !t.ok).length} failed` : ''}` }),
+          h('span', { class: 'tool-history-hint', 'aria-hidden': 'true', text: 'View activity' })),
+        activity,
+      ));
+    }
     for (const tool of tools) {
       const icon = tool.done
         ? h('span', { class: tool.ok ? 'tool-ok' : 'tool-fail', text: tool.ok ? '✓' : '✗' })
         : h('span', { class: 'spinner' });
-      container.append(h('div', { class: 'tool-line' },
+      activity.append(h('div', { class: 'tool-line' },
         h('span', { class: 'tool-icon' }, icon),
         h('span', { text: `${tool.parent ? 'CodeMode · ' : ''}${tool.status === 'cancelled' ? 'Cancelled · ' : tool.done && !tool.ok ? 'Failed · ' : ''}${this.toolLabel(tool)}` }),
       ));
@@ -211,15 +284,17 @@ export class MessageView {
           h('summary', { text: tool.done ? 'Output' : 'Live output' }),
           h('pre', { text: tool.output }),
         );
-        container.append(details);
+        activity.append(details);
       }
-      if (tool.name === 'delegate_task') container.append(this.subagentList(message, tool, container));
     }
+    if (tools.some(t => t.name === 'delegate_task' || t.name === 'delegate_agent')) container.append(this.subagentList(message, container));
+    // Rebuilt on every stream tick; keep any output the user opened or closed.
+    if (container.isConnected) this.restoreDetails(container);
   }
 
-  // Subagents of a delegate_task call, nested under it. Live from the run's
+  // Workers are listed once per message, including custom-role fallbacks. Live from
   // subagent.* events; for finished messages fetched once from the server.
-  subagentList(message, tool, container) {
+  subagentList(message, container) {
     const all = this.chat.subagents.get(message.id);
     const list = h('div', { class: 'subagents' });
     if (!all) {
@@ -236,8 +311,7 @@ export class MessageView {
       }
       return list;
     }
-    const mine = all.filter((s) => !s.tool_call_id || s.tool_call_id === tool.id);
-    for (const sub of mine) {
+    for (const sub of all) {
       const running = sub.status === 'running';
       const icon = running
         ? h('span', { class: 'spinner' })
@@ -263,19 +337,48 @@ export class MessageView {
     container.replaceChildren();
     container.hidden = sources.length === 0;
     if (!sources.length) return;
-    container.append(h('div', { class: 'sources-title', text: 'Sources' }));
+    const details = h('details', { class: 'source-details' }, h('summary', { text: `${sources.length} ${sources.length === 1 ? 'source' : 'sources'}` }));
+    const list = h('div', { class: 'source-list' });
+    details.append(list);
+    container.append(details);
     for (const source of sources) {
       if (source && source.kind === 'file') {
         const n = source.n ? `[${source.n}] ` : '';
-        container.append(h('span', { class: 'source-file', title: source.snippet || source.title || '', text: `${n}${source.title || 'Document'}` }));
+        list.append(h('span', { class: 'source-file', title: source.snippet || source.title || '', text: `${n}${source.title || 'Document'}` }));
         continue;
       }
       if (!source || !/^https?:\/\//i.test(source.url || '')) continue;
       const label = source.title || shortHost(source.url);
-      container.append(h('a', {
+      list.append(h('a', {
         href: source.url, target: '_blank', rel: 'noopener noreferrer', text: label, title: source.url,
       }));
     }
+    if (container.isConnected) this.restoreDetails(container);
+  }
+
+  fillProgress(container, message) {
+    container.hidden = message.status !== 'streaming';
+    if (container.hidden) return;
+    const start = Date.parse(message.created_at || '') || this.chat.runStartedAt || Date.now();
+    const tools = this.toolsFor(message);
+    const active = tools.filter(t => !t.done);
+    const label = this.chat.retrying ? 'Reconnecting to the same model' : this.chat.queued ? 'Waiting for the model' : active.length ? (active[active.length - 1].name === 'run_shell' ? 'Running a command' : this.toolLabel(active[active.length - 1])) : message.liveThinkingActive && thinkingPreview(message) ? 'Thinking' : 'Working';
+    if (!container.querySelector('.spinner')) {
+      container.replaceChildren(h('span', { class: 'spinner', 'aria-hidden': 'true' }),
+        h('span', { class: 'work-label' }), h('span', { class: 'work-elapsed' }));
+    }
+    container.querySelector('.work-label').textContent = label;
+    const elapsed = container.querySelector('.work-elapsed');
+    elapsed.textContent = elapsedLabel(start);
+    elapsed.setAttribute('aria-label', `Elapsed ${elapsedLabel(start)}`);
+  }
+
+  updateElapsed() {
+    const message = this.chat.currentAssistant();
+    if (!message) return;
+    const node = this.listEl.querySelector(`[data-message-id="${cssEscape(message.id)}"]`);
+    const progress = node?.querySelector('.typing');
+    if (progress) this.fillProgress(progress, message);
   }
 
   fillStatus(container, message) {
@@ -305,18 +408,19 @@ export class MessageView {
       return;
     }
     const answer = node.querySelector('.answer');
-    if (answer) answer.innerHTML = renderMarkdown(message.content || '');
+    if (answer) answer.innerHTML = renderAnswer(message);
 
     const thinking = node.querySelector('.thinking');
-    if (message.thinking) {
+    const preview = thinkingPreview(message);
+    if (preview) {
       if (!thinking) {
-        this.renderMessages();
-        return;
+        node.querySelector('.typing').before(this.thinkingNode(message));
+      } else {
+        thinking.querySelector('.thinking-body').textContent = preview;
+        thinking.querySelector('.thinking-label').textContent = message.liveThinkingActive ? 'Thinking…' : 'Latest thinking';
       }
-      const summary = thinking.querySelector('summary');
-      if (summary) summary.textContent = this.thinkingLabel(message);
-      const body = thinking.querySelector('.thinking-body');
-      if (body) body.textContent = message.thinking;
+      const body = node.querySelector('.thinking-body');
+      body.scrollTop = body.scrollHeight;
     } else if (thinking) {
       thinking.remove();
     }
@@ -339,7 +443,7 @@ export class MessageView {
     if (status) this.fillStatus(status, message);
 
     const typing = node.querySelector('.typing');
-    if (typing) typing.hidden = !(message.status === 'streaming' && !message.content && !this.toolsFor(message).length);
+    if (typing) this.fillProgress(typing, message);
 
     node.querySelectorAll('[data-action="regenerate"]').forEach((button) => { button.disabled = chat.streaming; });
     node.querySelectorAll('[data-action="sibling-prev"], [data-action="sibling-next"]').forEach((button) => { button.disabled = chat.streaming; });
@@ -356,12 +460,11 @@ export class MessageView {
     const message = id ? chat.messages.find((m) => m.id === id) : null;
 
     if (action === 'copy-code') {
-      const code = actionEl.closest('.code-block')?.querySelector('code');
-      if (code) copyText(code.textContent).then(() => toast('Copied', 'info')).catch(() => toast('Copy failed'));
+      handleCodeCopy(event);
       return;
     }
     if (action === 'copy' && message) {
-      copyText(message.content).then(() => toast('Copied', 'info')).catch(() => toast('Copy failed'));
+      copyWithFeedback(actionEl, message.content);
       return;
     }
     if (action === 'edit' && message) {

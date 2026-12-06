@@ -42,10 +42,13 @@ pub struct Skill {
     pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The tool group (see `groups`); empty when taken out of grouping.
+    #[sqlx(default)]
+    pub tool_group: Option<String>,
 }
 
 const COLS: &str = "id, name, category, description, triggers, body, version, state, pinned, locked, origin, license, \
-                    metadata, tainted, source_conversation_id, use_count, last_used_at, created_at, updated_at";
+                    metadata, tainted, source_conversation_id, use_count, last_used_at, created_at, updated_at, tool_group";
 
 /// The content of a skill at one point in time (what the ledger snapshots).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -518,7 +521,11 @@ pub fn parse_skill_md(text: &str) -> SkillDoc {
     let mut map: Vec<(String, Value)> = Vec::new();
     let mut parent: Option<String> = None;
     let mut list_key: Option<String> = None;
-    for raw in front.lines() {
+    let lines: Vec<&str> = front.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i];
+        i += 1;
         let line = raw.trim_end();
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
@@ -550,6 +557,21 @@ pub fn parse_skill_md(text: &str) -> SkillDoc {
             }
             map.push((key.clone(), Value::Array(vec![])));
             list_key = Some(key);
+        } else if let Some(style) = block_scalar_style(v) {
+            // `description: >` / `|` blocks: the value is the following lines
+            // indented deeper than the key.
+            let mut block: Vec<&str> = Vec::new();
+            while i < lines.len() {
+                let next = lines[i].trim_end();
+                let next_indent = next.len() - next.trim_start().len();
+                if !next.trim().is_empty() && next_indent <= indent {
+                    break;
+                }
+                block.push(next);
+                i += 1;
+            }
+            map.push((key, Value::String(fold_block(&block, style))));
+            list_key = None;
         } else if let Some(l) = inline_list(v) {
             map.push((key, json!(l)));
             list_key = None;
@@ -590,6 +612,36 @@ pub fn parse_skill_md(text: &str) -> SkillDoc {
         }
     }
     doc
+}
+
+/// `>` (folded) or `|` (literal), with optional chomping/indent indicators.
+fn block_scalar_style(v: &str) -> Option<char> {
+    let mut chars = v.chars();
+    let style = chars.next().filter(|c| *c == '>' || *c == '|')?;
+    chars.all(|c| c == '-' || c == '+' || c.is_ascii_digit()).then_some(style)
+}
+
+fn fold_block(lines: &[&str], style: char) -> String {
+    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    let body: Vec<&str> = lines.iter().map(|l| if l.len() >= indent { &l[indent..] } else { "" }).collect();
+    if style == '|' {
+        return body.join("\n").trim().to_string();
+    }
+    // Folded: lines join with spaces; blank lines become paragraph breaks.
+    let mut out = String::new();
+    let mut pending_break = false;
+    for l in body {
+        if l.trim().is_empty() {
+            pending_break = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if pending_break { "\n" } else { " " });
+        }
+        out.push_str(l.trim());
+        pending_break = false;
+    }
+    out
 }
 
 fn yaml_str(s: &str) -> String {
@@ -663,4 +715,16 @@ mod tests {
         assert_eq!(d.triggers, vec!["tea", "brew"]);
         assert_eq!(d.body, "1. Boil water.");
     }
+
+    #[test]
+    fn block_scalar_descriptions_are_read() {
+        let d = parse_skill_md("---\nname: demo\ndescription: >\n  Use this when\n  deploying.\n\n  Second part.\ntags: [a, b]\n---\nBody\n");
+        assert_eq!(d.description.as_deref(), Some("Use this when deploying.\nSecond part."));
+        assert_eq!(d.triggers, vec!["a".to_string(), "b".to_string()]);
+        let d = parse_skill_md("---\nname: demo\ndescription: |-\n  line one\n  line two\nlicense: MIT\n---\nBody\n");
+        assert_eq!(d.description.as_deref(), Some("line one\nline two"));
+        assert_eq!(d.license.as_deref(), Some("MIT"));
+        assert_eq!(d.body, "Body");
+    }
+
 }

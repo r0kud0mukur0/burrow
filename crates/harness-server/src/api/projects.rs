@@ -74,3 +74,35 @@ pub async fn conversations(State(st):State<AppState>,u:AuthUser,Path(id):Path<Uu
     let rows=store::list_conversations(&mut tx,q.before,limit,None,q.archived,&store::ListFilter{project:Some(Some(id)),..Default::default()}).await?;tx.commit().await?;
     let next=(rows.len() as i64==limit).then(||rows.last().map(|r|r.updated_at)).flatten();Ok(Json(json!({"data":rows,"next_before":next})))
 }
+pub async fn delete_preview(State(st):State<AppState>,u:AuthUser,Path(id):Path<Uuid>)->ApiResult<Json<projects::delete::Preview>> {
+    let mut tx=db::tenant_tx(&st.db,u.user.id).await?;let preview=projects::delete::preview(&mut tx,u.user.id,id).await?;tx.commit().await?;Ok(Json(preview))
+}
+#[derive(Deserialize)]pub struct Delete{#[serde(default)]chats:projects::delete::Chats}
+/// Permanently delete an archived project. Owner only; refused while a reply runs.
+pub async fn delete(State(st):State<AppState>,u:AuthUser,Path(id):Path<Uuid>,q:Result<Query<Delete>,axum::extract::rejection::QueryRejection>)->ApiResult<Json<Value>> {
+    let Query(q)=q.map_err(|_|ApiError::BadRequest("chats must be move or delete".into()))?;
+    let mut tx=db::tenant_tx(&st.db,u.user.id).await?;let done=projects::delete::delete(&mut tx,u.user.id,id,q.chats).await?;tx.commit().await?;
+    tracing::info!(project=%id,owner=%u.user.id,chats_moved=done.chats_moved,chats_deleted=done.chats_deleted,goals=done.goals_deleted,artifacts=done.artifacts_detached,"project deleted");
+    for (kind,resource,_) in &done.scopes {if kind=="mcp" {st.sbx.mcp.stop_calls_server(*resource);}}
+    let deleted=q.chats==projects::delete::Chats::Delete;
+    for chat in &done.conversations {st.events.publish(u.user.id,"conversation.updated",json!({"conversation_id":chat,"deleted":deleted,"project_id":Value::Null}));}
+    for actor in std::iter::once(u.user.id).chain(done.members.iter().copied()) {st.events.publish(actor,"project.updated",json!({"project_id":id,"deleted":true}));}
+    if let Some((scope,entry))=projects::delete::sandbox_folder(&done.project) {
+        if let Some(manager)=st.sandboxes.clone() {
+            let owner=u.user.id;
+            // Best effort after commit: only an already-connected VM, only this project's folder.
+            tokio::spawn(async move {
+                let result=async {
+                    let Some(h)=manager.connected(owner).await? else {return anyhow::Ok(false)};
+                    h.scoped_files(scope)?.delete(&entry,true).await?;anyhow::Ok(true)
+                }.await;
+                match result {
+                    Ok(true)=>tracing::info!(project=%id,%owner,"removed deleted project's workspace folder"),
+                    Ok(false)=>tracing::info!(project=%id,%owner,"workspace VM not connected; deleted project's folder left in the owner's VM"),
+                    Err(e)=>tracing::warn!(project=%id,%owner,error=format!("{e:#}"),"could not remove deleted project's workspace folder"),
+                }
+            });
+        }
+    }
+    Ok(Json(json!({"deleted":true,"chats_moved":done.chats_moved,"chats_deleted":done.chats_deleted})))
+}

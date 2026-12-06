@@ -262,8 +262,13 @@ mod unix_ms {
 
 /// Where policies come from and where the audit log goes.
 pub trait PolicySource: Send + Sync + 'static {
+    fn requires_authentication(&self) -> bool { false }
     /// The policy for a connecting client, or `None` to refuse it outright.
     fn policy_for(&self, client: IpAddr) -> impl Future<Output = Option<ClientPolicy>> + Send;
+    /// Authenticated runtimes cannot be identified by source IP (shared gateway).
+    fn policy_for_authenticated(&self, client: IpAddr, _authorization: Option<&str>) -> impl Future<Output = Option<ClientPolicy>> + Send {
+        self.policy_for(client)
+    }
     /// Record a finished request. Must not block.
     fn record(&self, entry: LogEntry);
 }

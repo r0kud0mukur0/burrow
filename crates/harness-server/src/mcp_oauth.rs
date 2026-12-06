@@ -481,21 +481,82 @@ pub async fn status(st: &AppState, owner: Uuid) -> sqlx::Result<std::collections
 }
 
 /// Well-known remote connectors people can add with one tap.
+///
+/// `auth` is "oauth" (account sign-in; the service must allow apps to register
+/// themselves), "none", or "key:<header>" with an optional `key_prefix` put in
+/// front of the key (such as "Bearer ") and `key_help` saying where to get it.
+/// Every sign-in entry was checked for self-registration (see `live` below).
 pub fn catalog() -> Value {
-    let c = |id: &str, name: &str, url: &str, auth: &str, about: &str| json!({"id": id, "name": name, "url": url, "auth": auth, "description": about});
+    let c = |id: &str, name: &str, category: &str, url: &str, auth: &str, about: &str| {
+        json!({"id": id, "name": name, "category": category, "url": url, "auth": auth, "description": about})
+    };
+    let key = |id: &str, name: &str, category: &str, url: &str, header: &str, prefix: &str, about: &str, help: &str| {
+        json!({"id": id, "name": name, "category": category, "url": url, "auth": format!("key:{header}"), "key_prefix": prefix, "key_help": help, "description": about})
+    };
+    const DEV: &str = "Development";
+    const APPS: &str = "Mobile apps";
+    const DESIGN: &str = "Design";
+    const WORK: &str = "Work and projects";
+    const DATA: &str = "Data and cloud";
+    const MONEY: &str = "Payments";
+    const DOCS: &str = "Docs and search";
+    const MEDIA: &str = "AI and media";
     json!([
-        c("expo", "Expo", "https://mcp.expo.dev/mcp", "oauth", "EAS builds, TestFlight feedback, app store reviews and Expo docs."),
-        c("revenuecat", "RevenueCat", "https://mcp.revenuecat.ai/mcp", "oauth", "Subscriptions, offerings, paywalls and revenue charts."),
-        c("mobbin", "Mobbin", "https://api.mobbin.com/mcp", "oauth", "Search real app screens and flows for design reference."),
-        c("linear", "Linear", "https://mcp.linear.app/mcp", "oauth", "Issues, projects and cycles."),
-        c("notion", "Notion", "https://mcp.notion.com/mcp", "oauth", "Search, read and update Notion pages and databases."),
-        c("sentry", "Sentry", "https://mcp.sentry.dev/mcp", "oauth", "Errors, issues and releases."),
-        c("stripe", "Stripe", "https://mcp.stripe.com", "oauth", "Customers, payments, products and Stripe docs."),
-        c("atlassian", "Jira and Confluence", "https://mcp.atlassian.com/v1/mcp", "oauth", "Jira issues and Confluence pages."),
-        c("intercom", "Intercom", "https://mcp.intercom.com/mcp", "oauth", "Conversations and contacts."),
-        c("figma", "Figma", "https://mcp.figma.com/mcp", "oauth", "Read designs and components (Figma may limit which apps can sign in)."),
-        c("context7", "Context7", "https://mcp.context7.com/mcp", "none", "Up-to-date library documentation. No account needed."),
-        c("twenty_first", "21st.dev Magic", "https://21st.dev/api/mcp", "key:x-api-key", "UI component generation. Needs an API key from 21st.dev."),
+        // Mobile apps
+        c("expo", "Expo", APPS, "https://mcp.expo.dev/mcp", "oauth", "EAS builds, TestFlight feedback, app store reviews and Expo docs."),
+        c("revenuecat", "RevenueCat", APPS, "https://mcp.revenuecat.ai/mcp", "oauth", "Subscriptions, offerings, paywalls and revenue charts."),
+        // Design
+        c("mobbin", "Mobbin", DESIGN, "https://api.mobbin.com/mcp", "oauth", "Search real app screens and flows for design reference."),
+        c("figma", "Figma", DESIGN, "https://mcp.figma.com/mcp", "oauth", "Read designs and components (Figma may limit which apps can sign in)."),
+        key("twenty_first", "21st.dev Magic", DESIGN, "https://21st.dev/api/mcp", "x-api-key", "", "UI component generation.", "Create a key at 21st.dev under Magic → API keys."),
+        c("canva", "Canva", DESIGN, "https://mcp.canva.com/mcp", "oauth", "Create and edit Canva designs."),
+        c("webflow", "Webflow", DESIGN, "https://mcp.webflow.com/mcp", "oauth", "Webflow sites, pages and CMS content."),
+        c("wix", "Wix", DESIGN, "https://mcp.wix.com/mcp", "oauth", "Wix sites, stores and bookings."),
+        c("miro", "Miro", DESIGN, "https://mcp.miro.com/", "oauth", "Read and add to Miro boards."),
+        // Development
+        key("github", "GitHub", DEV, "https://api.githubcopilot.com/mcp/", "Authorization", "Bearer ", "Repositories, issues, pull requests and Actions.", "Create a personal access token at github.com → Settings → Developer settings → Personal access tokens."),
+        c("gitlab", "GitLab", DEV, "https://gitlab.com/api/v4/mcp", "oauth", "GitLab projects, issues and merge requests (gitlab.com)."),
+        c("sentry", "Sentry", DEV, "https://mcp.sentry.dev/mcp", "oauth", "Errors, issues and releases."),
+        c("vercel", "Vercel", DEV, "https://mcp.vercel.com", "oauth", "Projects, deployments and build logs."),
+        c("netlify", "Netlify", DEV, "https://netlify-mcp.netlify.app/mcp", "oauth", "Sites, deploys and environment settings."),
+        c("cloudflare", "Cloudflare", DEV, "https://bindings.mcp.cloudflare.com/mcp", "oauth", "Workers, KV, R2 and D1 in your Cloudflare account."),
+        c("postman", "Postman", DEV, "https://mcp.postman.com/mcp", "oauth", "Workspaces, collections, environments and mocks."),
+        c("semgrep", "Semgrep", DEV, "https://mcp.semgrep.ai/mcp", "oauth", "Scan code for security problems."),
+        c("jam", "Jam", DEV, "https://mcp.jam.dev/mcp", "oauth", "Bug reports with console logs, network requests and video."),
+        c("datadog", "Datadog", DEV, "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp", "oauth", "Logs, metrics, monitors and incidents (US1 site)."),
+        key("posthog", "PostHog", DEV, "https://mcp.posthog.com/mcp", "Authorization", "Bearer ", "Product analytics, feature flags and experiments.", "Create a personal API key in PostHog → Settings → Personal API keys."),
+        // Data and cloud
+        c("supabase", "Supabase", DATA, "https://mcp.supabase.com/mcp", "oauth", "Supabase projects, tables, SQL and edge functions."),
+        c("neon", "Neon", DATA, "https://mcp.neon.tech/mcp", "oauth", "Neon Postgres projects, branches and SQL."),
+        c("prisma", "Prisma Postgres", DATA, "https://mcp.prisma.io/mcp", "oauth", "Prisma Postgres databases and migrations."),
+        c("airtable", "Airtable", DATA, "https://mcp.airtable.com/mcp", "oauth", "Airtable bases, tables and records."),
+        c("dropbox", "Dropbox", DATA, "https://mcp.dropbox.com/mcp", "oauth", "Find and read files in Dropbox."),
+        // Work and projects
+        c("linear", "Linear", WORK, "https://mcp.linear.app/mcp", "oauth", "Issues, projects and cycles."),
+        c("notion", "Notion", WORK, "https://mcp.notion.com/mcp", "oauth", "Search, read and update Notion pages and databases."),
+        c("atlassian", "Jira and Confluence", WORK, "https://mcp.atlassian.com/v1/mcp", "oauth", "Jira issues and Confluence pages."),
+        c("intercom", "Intercom", WORK, "https://mcp.intercom.com/mcp", "oauth", "Conversations and contacts."),
+        c("monday", "monday.com", WORK, "https://mcp.monday.com/mcp", "oauth", "Boards, items and updates."),
+        c("clickup", "ClickUp", WORK, "https://mcp.clickup.com/mcp", "oauth", "Tasks, lists and docs."),
+        c("todoist", "Todoist", WORK, "https://ai.todoist.net/mcp", "oauth", "Tasks and projects."),
+        c("granola", "Granola", WORK, "https://mcp.granola.ai/mcp", "oauth", "Meeting notes and transcripts."),
+        c("cal_com", "Cal.com", WORK, "https://mcp.cal.com/mcp", "oauth", "Bookings, event types and availability."),
+        c("zapier", "Zapier", WORK, "https://mcp.zapier.com/api/mcp/mcp", "oauth", "Run actions in thousands of apps through Zapier."),
+        // Payments
+        c("stripe", "Stripe", MONEY, "https://mcp.stripe.com", "oauth", "Customers, payments, products and Stripe docs."),
+        c("paypal", "PayPal", MONEY, "https://mcp.paypal.com/mcp", "oauth", "Invoices, orders and transactions."),
+        c("square", "Square", MONEY, "https://mcp.squareup.com/mcp", "oauth", "Payments, catalog, customers and orders."),
+        // AI and media
+        c("higgsfield", "Higgsfield", MEDIA, "https://mcp.higgsfield.ai/mcp", "oauth", "Generate images and video."),
+        c("hugging_face", "Hugging Face", MEDIA, "https://huggingface.co/mcp", "none", "Search models, datasets, Spaces and papers."),
+        c("apify", "Apify", MEDIA, "https://mcp.apify.com", "oauth", "Web scrapers and automation actors."),
+        // Docs and search (no account needed)
+        c("context7", "Context7", DOCS, "https://mcp.context7.com/mcp", "none", "Up-to-date library documentation. No account needed."),
+        c("deepwiki", "DeepWiki", DOCS, "https://mcp.deepwiki.com/mcp", "none", "Ask questions about any public GitHub repository. No account needed."),
+        c("exa", "Exa search", DOCS, "https://mcp.exa.ai/mcp", "none", "Web and code search. No account needed (rate limited)."),
+        c("ms_learn", "Microsoft Learn", DOCS, "https://learn.microsoft.com/api/mcp", "none", "Microsoft and Azure documentation. No account needed."),
+        c("aws_docs", "AWS Knowledge", DOCS, "https://knowledge-mcp.global.api.aws", "none", "AWS documentation and guidance. No account needed."),
+        c("cloudflare_docs", "Cloudflare docs", DOCS, "https://docs.mcp.cloudflare.com/mcp", "none", "Cloudflare documentation. No account needed."),
     ])
 }
 
@@ -520,9 +581,18 @@ mod tests {
 
     #[test]
     fn catalog_entries_are_complete() {
+        let mut ids = std::collections::HashSet::new();
         for e in catalog().as_array().unwrap() {
-            assert!(e["url"].as_str().unwrap().starts_with("https://"));
-            assert!(e["id"].as_str().unwrap().bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+            let id = e["id"].as_str().unwrap();
+            assert!(ids.insert(id.to_string()), "duplicate {id}");
+            assert!(e["url"].as_str().unwrap().starts_with("https://"), "{id}");
+            assert!(!id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'), "{id}");
+            assert!(!e["name"].as_str().unwrap().is_empty() && !e["category"].as_str().unwrap().is_empty(), "{id}");
+            let auth = e["auth"].as_str().unwrap();
+            assert!(auth == "oauth" || auth == "none" || auth.strip_prefix("key:").is_some_and(|h| !h.is_empty()), "{id}: {auth}");
+            if auth.starts_with("key:") {
+                assert!(!e["key_help"].as_str().unwrap().is_empty(), "{id}");
+            }
         }
     }
 }
@@ -534,6 +604,15 @@ mod live {
     #[ignore]
     async fn catalog_discovery() {
         for e in super::catalog().as_array().unwrap() {
+            if e["auth"] == "none" {
+                // Anyone may connect: the handshake must answer without an account.
+                let r = reqwest::Client::new().post(e["url"].as_str().unwrap())
+                    .header("Accept", "application/json, text/event-stream")
+                    .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}))
+                    .send().await;
+                println!("{}  {:<14} open", if r.as_ref().is_ok_and(|r| r.status().is_success()) { "OK  " } else { "FAIL" }, e["id"].as_str().unwrap());
+                continue;
+            }
             if e["auth"] != "oauth" {
                 continue;
             }

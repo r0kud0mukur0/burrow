@@ -414,3 +414,89 @@ async fn contrast_evidence_is_owner_private_and_chat_deletion_cascades() {
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM learning_experiments WHERE id=$1").bind(id).fetch_one(&mut *tx).await.unwrap();assert_eq!(count,0);tx.commit().await.unwrap();
     sqlx::query("DELETE FROM users WHERE id=ANY($1)").bind(vec![owner,other]).execute(&db).await.unwrap();
 }
+
+#[tokio::test]
+async fn project_memories_stay_in_their_project_and_compact_settings_round_trip() {
+    let db = need_db!();
+    let a = user(&db).await;
+    let mut tx = db::tenant_tx(&db, a).await.unwrap();
+    let (p1, p2) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, name) in [(p1, "Trip"), (p2, "Taxes")] {
+        sqlx::query("INSERT INTO projects (id, owner_id, name, kind, workspace_root) VALUES ($1, $2, $3, 'sandbox', '/workspace/projects/' || $1::text)")
+            .bind(id).bind(a).bind(name).execute(&mut *tx).await.unwrap();
+    }
+    let everywhere = memory::Provenance { origin: "agent", ..Default::default() };
+    let trip = memory::Provenance { origin: "compact", project_id: Some(p1), ..Default::default() };
+    memory::insert(&mut tx, a, "memory", "The user prefers window seats.", &everywhere).await.unwrap();
+    memory::insert(&mut tx, a, "memory", "The cabin booking is under the name Rivera.", &trip).await.unwrap();
+
+    let seen = |es: Vec<memory::Entry>| es.into_iter().map(|e| e.content).collect::<Vec<_>>();
+    let in_trip = seen(memory::ranked(&mut tx, "cabin booking", Some(p1)).await.unwrap());
+    assert_eq!(in_trip.len(), 2, "{in_trip:?}");
+    let in_taxes = seen(memory::ranked(&mut tx, "cabin booking", Some(p2)).await.unwrap());
+    assert_eq!(in_taxes, vec!["The user prefers window seats."]);
+    let no_project = seen(memory::ranked(&mut tx, "cabin booking", None).await.unwrap());
+    assert_eq!(no_project, vec!["The user prefers window seats."]);
+    let listed = memory::list_in(&mut tx, None, None, None, Some(p1)).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].origin, "compact");
+
+    let s = super::settings(&mut tx).await.unwrap();
+    assert_eq!((s.compact_at, s.compact_memories), (None, true));
+    let s = super::update_compact(&mut tx, a, &super::CompactPatch { compact_at: Some(Some(0.7)), compact_memories: Some(false) }).await.unwrap();
+    assert_eq!((s.compact_at, s.compact_memories), (Some(0.7), false));
+    // Changing another option keeps the compaction choices.
+    let s = super::update_settings(&mut tx, a, None, Some(false), None).await.unwrap();
+    assert_eq!((s.compact_at, s.compact_memories, s.review_enabled), (Some(0.7), false, false));
+    let s = super::update_compact(&mut tx, a, &super::CompactPatch { compact_at: Some(None), compact_memories: None }).await.unwrap();
+    assert_eq!((s.compact_at, s.compact_memories), (None, false));
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn skill_groups_follow_projects_and_suggest_once() {
+    use super::groups;
+    let db = need_db!();
+    let a = user(&db).await;
+    let mut tx = db::tenant_tx(&db, a).await.unwrap();
+    let (p1, p2) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, name) in [(p1, "Shop"), (p2, "Blog")] {
+        sqlx::query("INSERT INTO projects (id, owner_id, name, kind, workspace_root) VALUES ($1, $2, $3, 'sandbox', '/workspace/projects/' || $1::text)")
+            .bind(id).bind(a).bind(name).execute(&mut *tx).await.unwrap();
+    }
+    for name in ["stripe-webhooks", "stripe", "brainstorm-ideas"] {
+        let snap = skills::Snapshot { name: name.into(), category: "general".into(), description: "d".into(), body: "b".into(), ..Default::default() };
+        skills::apply_snapshot(&mut tx, a, &snap, &skills::Actor::user(), "create", "user", false, None).await.unwrap();
+    }
+    assert_eq!(groups::auto_group(&mut tx, a).await.unwrap(), 2);
+    let g = groups::get(&mut tx, "stripe").await.unwrap().unwrap();
+    assert_eq!((g.everywhere, g.skills), (true, 2));
+
+    // Off everywhere, on in Shop: member skills follow.
+    groups::set(&mut tx, a, "stripe", false, vec![p1], None, None).await.unwrap();
+    let hook = skills::get_by_name(&mut tx, "stripe-webhooks").await.unwrap().unwrap();
+    let scope = crate::integration_scopes::scope(&mut tx, "skill", hook.id).await.unwrap();
+    assert_eq!((scope.all_projects, scope.project_ids.clone()), (false, vec![p1]));
+
+    // A Blog chat mentioning Stripe gets one suggestion, only once.
+    let conv = Uuid::now_v7();
+    sqlx::query("INSERT INTO conversations (id, owner_id, project_id, title, model) VALUES ($1, $2, $3, 't', 'mock')").bind(conv).bind(a).bind(p2).execute(&mut *tx).await.unwrap();
+    assert!(groups::detect(&mut tx, a, conv, "Add a pinstripe border").await.unwrap().is_empty());
+    let found = groups::detect(&mut tx, a, conv, "Let's take payments with Stripe").await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].project_id, found[0].skills), (p2, 2));
+    assert!(groups::detect(&mut tx, a, conv, "Stripe again").await.unwrap().is_empty());
+
+    // Accepting turns the group on for Blog too.
+    groups::decide(&mut tx, a, found[0].id, true).await.unwrap();
+    let scope = crate::integration_scopes::scope(&mut tx, "skill", hook.id).await.unwrap();
+    let mut want = vec![p1, p2];
+    want.sort();
+    assert_eq!(scope.project_ids, want);
+
+    // Taking a skill out of its group puts it back everywhere and keeps auto-grouping off it.
+    groups::assign(&mut tx, a, hook.id, None).await.unwrap();
+    assert!(crate::integration_scopes::scope(&mut tx, "skill", hook.id).await.unwrap().all_projects);
+    assert_eq!(groups::auto_group(&mut tx, a).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+}

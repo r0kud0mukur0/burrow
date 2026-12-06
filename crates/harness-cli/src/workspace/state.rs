@@ -1416,6 +1416,9 @@ impl State {
                 }
             }
             "run.queued" => self.status("Waiting for the model…"),
+            "run.model_changed" => self.status("Switched models; continuing from saved progress…"),
+            "run.retrying" => self.status("Reconnecting to the same model; completed actions are retained…"),
+            "run.retry_resumed" => self.status("Continuing from saved progress…"),
             "thinking.delta" => {
                 if let Some(run) = self.runs.get_mut(run_id) { run.thinking = true; }
             }

@@ -150,7 +150,13 @@ export function openShip({ conversationId } = {}) {
         selected = null; version++; clearTimeout(timer); dirty = () => false; detailSection.replaceChildren(); await load();
       } catch (error) { failure(error, 'Delete failed.'); }
     } }));
+    // The status poll re-renders once preparing/publishing finishes; keep the
+    // checks output or diff open if the user had expanded it meanwhile.
+    const opened = detailSection.dataset.shipId === row.id
+      ? new Set([...detailSection.querySelectorAll('details[open] > summary')].map(summary => summary.textContent)) : new Set();
     children.push(actions); detailSection.replaceChildren(...children);
+    detailSection.dataset.shipId = row.id;
+    for (const summary of detailSection.querySelectorAll('details > summary')) if (opened.has(summary.textContent)) summary.parentElement.open = true;
     if (busyStatus(row)) poll(row.id, version);
   }
 

@@ -163,7 +163,19 @@ impl<P: PolicySource> Proxy<P> {
             }
             Err(_) => return,
         };
-        let policy = self.policy.policy_for(client).await;
+        let mut headers = [httparse::EMPTY_HEADER; 128];
+        let mut request = httparse::Request::new(&mut headers);
+        if !matches!(request.parse(&head), Ok(httparse::Status::Complete(_))) {
+            let _ = respond(&mut sock, 400, "invalid proxy request").await;
+            return;
+        }
+        let mut auth = request.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("proxy-authorization"));
+        let authorization = auth.next().map(|h| std::str::from_utf8(h.value).unwrap_or(""));
+        if auth.next().is_some() {
+            let _ = respond(&mut sock, 400, "duplicate proxy authentication").await;
+            return;
+        }
+        let policy = self.policy.policy_for_authenticated(client, authorization).await;
         let mut entry = LogEntry {
             at: SystemTime::now(),
             subject: policy.as_ref().map(|p| p.subject.clone()),
@@ -179,6 +191,7 @@ impl<P: PolicySource> Proxy<P> {
             secrets: Vec::new(),
         };
         let outcome = match &policy {
+            None if self.policy.requires_authentication() => Err(Refusal {status:407,decision:Decision::Denied,reason:"proxy authentication required".into()}),
             None => Err(Refusal::denied("unknown client address")),
             Some(p) => self.process(&mut sock, &head, &rest, p, &mut entry).await,
         };
@@ -244,13 +257,19 @@ impl<P: PolicySource> Proxy<P> {
             if !policy.port_allowed(80) {return Err(Refusal::denied("bridge port is disabled"));}
             policy.decide_host(&host).map_err(Refusal::denied)?;
             let (origin, address)=self.cfg.provider_bridge.as_ref().ok_or_else(||Refusal::denied("local model bridge is not configured"))?;
-            if method!="POST" || url.path()!="/v1/provider-bridge/completions" || url.query().is_some() || url.port().is_some() {
-                return Err(Refusal::denied("only the local model completion route is available"));
+            // Two fixed routes: the local model, and Burrow's tools for one Claude or Codex reply.
+            let (path, prefix, wait, max_reply): (&str, &[u8], u64, u64) = match url.path() {
+                "/v1/provider-bridge/completions" => ("/v1/provider-bridge/completions", b"Bearer hpb_", 240, 256 * 1024),
+                "/v1/provider-bridge/tools" => ("/v1/provider-bridge/tools", b"Bearer htb_", 900, 1024 * 1024),
+                _ => return Err(Refusal::denied("only the local model and tool bridge routes are available")),
+            };
+            if method!="POST" || url.query().is_some() || url.port().is_some() {
+                return Err(Refusal::denied("only the local model and tool bridge routes are available"));
             }
             let values=|name:&str|req.headers.iter().filter(|h|h.name.eq_ignore_ascii_case(name)).map(|h|h.value).collect::<Vec<_>>();
             let lengths=values("content-length");
             let auth=values("authorization");
-            if lengths.len()!=1 || auth.len()!=1 || !auth[0].starts_with(b"Bearer hpb_") || !values("transfer-encoding").is_empty() {
+            if lengths.len()!=1 || auth.len()!=1 || !auth[0].starts_with(prefix) || !values("transfer-encoding").is_empty() {
                 return Err(Refusal::bad("bridge requires one capability and a fixed content length"));
             }
             let length=std::str::from_utf8(lengths[0]).ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|*n>0 && *n<=384*1024).ok_or_else(||Refusal::bad("bridge body exceeds its limit"))?;
@@ -264,12 +283,12 @@ impl<P: PolicySource> Proxy<P> {
             let connector=tokio_rustls::TlsConnector::from(self.tls.clone());
             let mut upstream=tokio::time::timeout(self.cfg.connect_timeout,connector.connect(name,tcp)).await
                 .map_err(|_|Refusal::upstream("bridge TLS timeout"))?.map_err(|_|Refusal::upstream("bridge TLS verification failed"))?;
-            let mut request=format!("POST /v1/provider-bridge/completions HTTP/1.1\r\nHost: {origin}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\nAuthorization: ").into_bytes();
+            let mut request=format!("POST {path} HTTP/1.1\r\nHost: {origin}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\nAuthorization: ").into_bytes();
             request.extend_from_slice(auth[0]);request.extend_from_slice(b"\r\n\r\n");request.extend_from_slice(&body);
             upstream.write_all(&request).await.map_err(|_|Refusal::upstream("bridge write failed"))?;
             entry.port=address.port();entry.bytes_up=request.len() as u64;
             // Never forward subsequent client bytes: this is one fixed request, not a tunnel.
-            entry.bytes_down=tokio::time::timeout(Duration::from_secs(240),tokio::io::copy(&mut upstream.take(256*1024),sock)).await
+            entry.bytes_down=tokio::time::timeout(Duration::from_secs(wait),tokio::io::copy(&mut upstream.take(max_reply),sock)).await
                 .map_err(|_|Refusal::upstream("bridge response timeout"))?.map_err(|_|Refusal::upstream("bridge response failed"))?;
             return Ok(());
         }
@@ -513,14 +532,16 @@ async fn respond(sock: &mut TcpStream, status: u16, reason: &str) -> std::io::Re
     let text = match status {
         400 => "Bad Request",
         403 => "Forbidden",
+        407 => "Proxy Authentication Required",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
         504 => "Gateway Timeout",
         _ => "Error",
     };
     let body = format!("harness egress: {reason}\n");
+    let challenge=if status==407 {"Proxy-Authenticate: Basic realm=\"Burrow workspace\"\r\n"} else {""};
     let msg = format!(
-        "HTTP/1.1 {status} {text}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nX-Burrow-Egress: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {text}\r\n{challenge}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nX-Burrow-Egress: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
         if status == 403 { "denied" } else { "error" }
     );

@@ -10,6 +10,13 @@
 //!    part of the conversation is summarised with a small model and stored as a
 //!    new checkpoint (`conversation_summaries`), keeping the most recent turns
 //!    verbatim. The run emits `context.compacted`.
+//! 3. The same summarising call lists details that matter later but not to
+//!    the current thread ("for later"). When the user keeps memory on, those
+//!    are saved as memories (origin `compact`), scoped to the chat's project,
+//!    so they stay findable after the messages leave the prompt.
+//!
+//! Each user picks when this happens (`learning_settings.compact_at`, a share
+//! of the context); otherwise the server's `compact_at` applies.
 //!
 //! Token counts are estimated (about 3.5 characters per token), which is
 //! enough to decide *when*; the engine's own limit stays the hard stop.
@@ -21,6 +28,8 @@ use crate::{AppState, db, engine::ChatMessage, store::Message};
 
 /// Most recent messages always kept verbatim.
 const KEEP_RECENT: usize = 6;
+/// At most this many "for later" memories per compaction.
+const MAX_LATER: usize = 5;
 /// Tool results newer than this many stay whole when pruning.
 const KEEP_TOOL_RESULTS: usize = 4;
 const SUMMARY_PREFIX: &str = "Summary of the earlier part of this conversation (older messages were compacted to save context):\n\n";
@@ -38,8 +47,88 @@ pub fn estimate_tokens(history: &[ChatMessage]) -> usize {
     chars * 2 / 7
 }
 
-fn budget(st: &AppState) -> usize {
-    (st.sbx.settings.context_tokens as f64 * st.sbx.settings.compact_at) as usize
+/// The user's own compaction choices, read once per run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Prefs {
+    /// Share of the context at which to compact; None = the server's default.
+    pub at: Option<f32>,
+    /// Save "for later" details as memories.
+    pub memories: bool,
+}
+
+pub async fn prefs(st: &AppState, owner: Uuid) -> Prefs {
+    let read = async {
+        let mut tx = db::tenant_tx(&st.db, owner).await?;
+        let s = crate::learning::settings(&mut tx).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(s)
+    };
+    match read.await {
+        Ok(s) => Prefs { at: s.compact_at, memories: s.compact_memories && s.memory_enabled },
+        Err(e) => {
+            tracing::warn!(error = %e, "reading compaction settings failed; using the server default");
+            Prefs { at: None, memories: false }
+        }
+    }
+}
+
+fn budget(st: &AppState, prefs: Prefs) -> usize {
+    let at = prefs.at.map(f64::from).unwrap_or(st.sbx.settings.compact_at);
+    (st.sbx.settings.context_tokens as f64 * at) as usize
+}
+
+/// Split the summariser's answer into the summary and the "for later" items.
+pub fn split_later(answer: &str) -> (String, Vec<String>) {
+    let lower = answer.to_lowercase();
+    let Some(at) = ["\nfor later:", "\n## for later", "\n**for later**", "\nfor later"].iter().filter_map(|m| lower.find(m)).min() else {
+        return (strip_heading(answer), vec![]);
+    };
+    let (summary, rest) = answer.split_at(at);
+    let rest = rest.trim_start();
+    let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or("");
+    let items = body
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim())
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("none") && !l.eq_ignore_ascii_case("(none)"))
+        .map(|l| l.chars().take(crate::learning::memory::MAX_ENTRY_CHARS).collect::<String>())
+        .take(MAX_LATER)
+        .collect();
+    (strip_heading(summary), items)
+}
+
+fn strip_heading(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("SUMMARY:").or_else(|| t.strip_prefix("Summary:")).unwrap_or(t);
+    t.trim().to_string()
+}
+
+/// Save "for later" items as memories in the chat's project (or everywhere when
+/// the chat has none). Returns how many were new.
+async fn save_later(st: &AppState, owner: Uuid, conversation_id: Uuid, items: &[String]) -> sqlx::Result<usize> {
+    use crate::learning::memory;
+    let mut tx = db::tenant_tx(&st.db, owner).await?;
+    let project: Option<Uuid> = sqlx::query_scalar("SELECT project_id FROM conversations WHERE id = $1")
+        .bind(conversation_id).fetch_optional(&mut *tx).await?.flatten();
+    let reasons = crate::learning::conversation_taint(&mut tx, conversation_id).await?;
+    let prov = memory::Provenance {
+        origin: "compact",
+        conversation_id: Some(conversation_id),
+        project_id: project,
+        tainted: !reasons.is_empty(),
+        taint_reasons: reasons,
+        ..Default::default()
+    };
+    let mut saved = 0;
+    for item in items {
+        let Ok(content) = memory::clean(item) else { continue };
+        if memory::find_duplicate(&mut tx, "memory", &content).await?.is_some() {
+            continue;
+        }
+        memory::insert(&mut tx, owner, "memory", &content, &prov).await?;
+        saved += 1;
+    }
+    tx.commit().await?;
+    Ok(saved)
 }
 
 /// Replace old tool outputs with a short stub. Returns how many were pruned.
@@ -74,6 +163,7 @@ pub async fn prepare(
     priority: crate::engine_sched::Priority,
     cancel: &tokio_util::sync::CancellationToken,
     deadline: Option<tokio::time::Instant>,
+    prefs: Prefs,
 ) -> Option<serde_json::Value> {
     let base = first_conv(history);
     if ids.len() != history.len() - base {
@@ -110,7 +200,7 @@ pub async fn prepare(
     }
 
     // 2. Summarise further if still too big.
-    if estimate_tokens(history) <= budget(st) {
+    if estimate_tokens(history) <= budget(st, prefs) {
         return None;
     }
     // After step 1 the history is: system…, [summary], ids[covered..] messages.
@@ -136,7 +226,7 @@ pub async fn prepare(
         transcript.push_str(&format!("{}: {c}\n\n", m.role.to_uppercase()));
     }
     // Keep the request itself within budget.
-    let max_chars = budget(st) * 3;
+    let max_chars = budget(st, prefs) * 3;
     if transcript.chars().count() > max_chars {
         transcript = transcript.chars().skip(transcript.chars().count() - max_chars).collect();
     }
@@ -145,7 +235,11 @@ pub async fn prepare(
             "system",
             "You compress chat history. Write a faithful, dense summary of the conversation below for the assistant to continue from: \
              the user's goals and preferences, decisions made, facts and numbers established, files, commands and code that matter, \
-             and open questions. Use short bullet points. Do not invent anything. Write in the language of the conversation.",
+             and open questions. Use short bullet points. Do not invent anything. Write in the language of the conversation.\n\n\
+             Then add a section that starts with the line FOR LATER: and list, one per line starting with \"- \", up to five \
+             self-contained facts that are not needed to continue this thread but would matter in a later conversation \
+             (decisions, names, numbers, preferences, where something lives). Write each so it makes sense on its own. \
+             If there are none, write \"- none\". Never put passwords, keys or tokens there.",
         ),
         ChatMessage::new("user", transcript),
     ];
@@ -179,7 +273,7 @@ pub async fn prepare(
         _ = wait(deadline) => return None,
     };
     drop(permit);
-    let summary = match result {
+    let answer = match result {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
         Ok(_) => return None,
         Err(e) => {
@@ -187,6 +281,8 @@ pub async fn prepare(
             return None;
         }
     };
+    let (summary, later) = split_later(&answer);
+    let summary = if summary.is_empty() { answer.clone() } else { summary };
     let saved = async {
         let mut tx = db::tenant_tx(&st.db, owner).await?;
         sqlx::query(
@@ -205,15 +301,26 @@ pub async fn prepare(
     if let Err(e) = saved {
         tracing::warn!(error = %e, "saving summary checkpoint failed");
     }
+    let mut memories_saved = 0;
+    if prefs.memories && !later.is_empty() {
+        match save_later(st, owner, conversation_id, &later).await {
+            Ok(n) => memories_saved = n,
+            Err(e) => tracing::warn!(error = %e, "saving details for later failed"),
+        }
+    }
     let before = estimate_tokens(history);
     history.splice(base..start + take, [ChatMessage::new("system", format!("{SUMMARY_PREFIX}{summary}"))]);
-    Some(json!({ "reason": "conversation", "messages_summarized": covered + take, "tokens_before": before, "tokens_after": estimate_tokens(history) }))
+    Some(json!({
+        "reason": "conversation", "messages_summarized": covered + take,
+        "tokens_before": before, "tokens_after": estimate_tokens(history),
+        "memories_saved": memories_saved,
+    }))
 }
 
 /// Between tool steps: prune old tool output when the prompt grows past the budget.
-pub fn trim_for_step(st: &AppState, history: &mut [ChatMessage]) -> Option<serde_json::Value> {
+pub fn trim_for_step(st: &AppState, history: &mut [ChatMessage], prefs: Prefs) -> Option<serde_json::Value> {
     let before = estimate_tokens(history);
-    if before <= budget(st) {
+    if before <= budget(st, prefs) {
         return None;
     }
     let n = prune_tool_outputs(history);
@@ -236,6 +343,20 @@ mod tests {
         assert!(h[2].content.contains("pruned"));
         assert_eq!(h[1].content.len(), 10);
         assert_eq!(h[7].content.len(), 2000);
+    }
+
+    #[test]
+    fn later_items_are_split_from_the_summary() {
+        let (s, later) = split_later("SUMMARY:\n- user is planning a trip\n\nFOR LATER:\n- The cabin booking is under the name Rivera\n- Budget is 2,000 KWD\n");
+        assert_eq!(s, "- user is planning a trip");
+        assert_eq!(later, vec!["The cabin booking is under the name Rivera", "Budget is 2,000 KWD"]);
+        let (s, later) = split_later("- only a summary");
+        assert_eq!(s, "- only a summary");
+        assert!(later.is_empty());
+        let (_, later) = split_later("- a\n\nFor later:\n- none");
+        assert!(later.is_empty());
+        let many = (0..9).map(|i| format!("- fact {i}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(split_later(&format!("- s\nFOR LATER:\n{many}")).1.len(), MAX_LATER);
     }
 
     #[test]

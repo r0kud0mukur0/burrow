@@ -498,13 +498,14 @@ mod tests {
     fn executor() -> Executor {
         Executor {
             workers: Arc::new(Semaphore::new(MAX_WORKERS)),
+            // Cargo may place tests in deps/ or build/<crate>/<hash>/out/.
             worker_path: std::env::current_exe()
                 .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join(worker_name()),
+                .ancestors()
+                .skip(1)
+                .map(|dir| dir.join(worker_name()))
+                .find(|path| path.is_file())
+                .expect("build the packaged CodeMode worker before tests"),
         }
     }
 

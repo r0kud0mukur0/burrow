@@ -112,6 +112,7 @@ async fn rls_isolates_autonomy_tables() {
             conversation_id: None,
             run_id: None,
             schedule_id: Some(s.id),
+            import_id: None,
         },
     )
     .await
@@ -395,7 +396,7 @@ pub(crate) async fn test_state_with(
     let sbx = crate::start_sandbox_ext(&db, sandboxes.as_deref()).await.unwrap();
     AppState(Arc::new(Inner {
         engine_slots: crate::engine_sched::Scheduler::new(capacity),
-        learning: Default::default(),
+        learning: Default::default(), whatsapp: Default::default(),
         advisor: Default::default(),
         captures: Default::default(),
         autonomy,
@@ -764,6 +765,15 @@ async fn setup_obeys_stop_and_time_budget_while_context_listing_is_blocked() {
 
 #[tokio::test]
 async fn lifeos_context_write_obeys_stop_and_time_budget() {
+    blocked_context_or_queue_obeys_stop_and_time_budget(false).await;
+}
+
+#[tokio::test]
+async fn queued_input_obeys_stop_and_time_budget() {
+    blocked_context_or_queue_obeys_stop_and_time_budget(true).await;
+}
+
+async fn blocked_context_or_queue_obeys_stop_and_time_budget(queued:bool) {
     let _fixtures = db::TEST_FIXTURES.read().await;
     let Some(db) = pool().await else { return };
     let owner = user(&db, "lifeos-context-cancel").await;
@@ -780,7 +790,7 @@ async fn lifeos_context_write_obeys_stop_and_time_budget() {
                     requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     entered.notify_one();
                     respond.notified().await;
-                    sse(tool_call("lifeos_read", json!({"section":"captures"})))
+                    sse(if queued {content_chunks("Completed before checking queued input",50)} else {tool_call("lifeos_read", json!({"section":"captures"}))})
                 }
             }
         }),
@@ -817,14 +827,15 @@ async fn lifeos_context_write_obeys_stop_and_time_budget() {
         respond.notify_one();
         let mut blocked = false;
         for _ in 0..100 {
-            blocked = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'UPDATE conversations SET learning_context_taint%')")
-                .bind(lock_pid).fetch_one(&db).await.unwrap();
+            let query=if queued {"SELECT id FROM conversations%FOR UPDATE"} else {"UPDATE conversations SET learning_context_taint%"};
+            blocked = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE $2)")
+                .bind(lock_pid).bind(query).fetch_one(&db).await.unwrap();
             if blocked {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(blocked, "the LifeOS result never reached its durable context write");
+        assert!(blocked, "the result never reached its context write or queue read");
         assert_eq!(
             st.engine_slots.available_permits(),
             2,
@@ -1620,4 +1631,246 @@ async fn jobs_run_into_the_inbox_within_budget_and_delegate() {
     let l = super::scheduler::launch(&st, job.clone(), "manual").await.unwrap();
     assert_eq!(l.status, "skipped");
     assert!(l.reason.unwrap().contains("daily token budget"));
+}
+
+#[tokio::test]
+async fn final_round_ignoring_tool_choice_saves_an_honest_checkpoint() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(db) = pool().await else { return };
+    let owner = user(&db, "final-checkpoint").await;
+    let log = Arc::new(Mutex::new(MockLog::default()));
+    let addr = accounting_engine(log.clone()).await;
+    let st = test_state(db, addr).await;
+    let (done, rx) = tokio::sync::oneshot::channel();
+    let (run, _) = start_run(&st, owner, "ALWAYS_TOOL", false, super::RunCtx {
+        budget: super::Budget { max_steps: 2, max_tokens: None, max_seconds: Some(10) },
+        done: Some(done), ..Default::default()
+    }).await;
+    let out = tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+    assert_eq!(out.status, "failed");
+    assert!(out.content.contains("task is unfinished"), "{}", out.content);
+    assert!(out.content.contains("not run"));
+    let requests = log.lock().unwrap().requests.clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["tool_choice"], "none");
+    assert!(requests[1].get("tools").is_none());
+    assert!(requests[1]["messages"].as_array().unwrap().iter().all(|m|m.get("tool_calls").is_none() && m["role"] != "tool"));
+    let events = run.subscribe(0); pin_mut!(events);
+    let mut calls = 0;
+    while let Some(event) = events.next().await { if event.kind == "tool.started" { calls += 1; } if event.is_end() {break;} }
+    assert_eq!(calls, 1, "final-round tool must not execute");
+}
+
+#[tokio::test]
+async fn current_role_work_uses_child_runs_and_falls_back_to_local() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(db) = pool().await else { return };
+    let owner = user(&db, "current-role-work").await;
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded = requests.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body):Json<Value>| {
+        let recorded = recorded.clone();
+        async move {
+            recorded.lock().unwrap().push(body.clone());
+            let child = body["messages"].as_array().unwrap().iter().any(|m|m["content"].as_str().unwrap_or("").contains("ROLE_WORK_MARKER"));
+            if child {
+                if body["model"] == "selected" { return (axum::http::StatusCode::BAD_REQUEST, "selected model unsupported").into_response(); }
+                return sse(content_chunks("Local worker verified the requested fixture.", 30));
+            }
+            if body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool" {
+                sse(content_chunks("Parent verified the worker report.", 30))
+            } else { sse(tool_call("delegate_agent",json!({"role":"coder","mode":"work","prompt":"Check the fixture"}))) }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+    let st = test_state(db,addr).await;
+    let mut tx = db::tenant_tx(&st.db,owner).await.unwrap();
+    crate::roles::list(&mut tx,owner).await.unwrap();
+    sqlx::query("UPDATE user_roles SET models=ARRAY['current','local'],mode='work',instructions='ROLE_WORK_MARKER' WHERE name='coder'").execute(&mut *tx).await.unwrap();
+    let project = db::new_id();
+    let root = format!("/workspace/projects/{project}");
+    sqlx::query("INSERT INTO projects(id,owner_id,name,kind,workspace_root) VALUES($1,$2,'Role fixture','sandbox',$3)").bind(project).bind(owner).bind(&root).execute(&mut *tx).await.unwrap();
+    let context = crate::projects::execution::resolve(&mut tx,project).await.unwrap();
+    let conv = crate::store::create_conversation(&mut tx,owner,None,"selected",None).await.unwrap();
+    sqlx::query("UPDATE conversations SET project_id=$2,tool_approval_mode='auto' WHERE id=$1").bind(conv.id).bind(project).execute(&mut *tx).await.unwrap();
+    let msg = crate::store::insert_user_message(&mut tx,owner,conv.id,None,"Use the coder for the fixture").await.unwrap();
+    let id = db::new_id();
+    let asst = crate::store::begin_assistant(&mut tx,owner,conv.id,msg.id,"selected",id,None).await.unwrap();
+    tx.commit().await.unwrap();
+    let (done,rx) = tokio::sync::oneshot::channel();
+    let run = crate::runs::spawn(st.clone(),crate::runs::RunSpec {
+        run_id:id,owner,conversation_id:conv.id,assistant_message_id:asst,model:"selected".into(),
+        history:vec![crate::engine::ChatMessage::new("user","Use the coder for the fixture")],branch_ids:vec![msg.id],needs_title:false,
+        tools:true,sandbox:true,created:json!({}),remote:None,project:Some(context),rag_scope:None,
+        autonomy:super::RunCtx { budget:super::Budget {max_steps:4,max_tokens:None,max_seconds:Some(20)},done:Some(done),..Default::default() }
+    });
+    let out=tokio::time::timeout(Duration::from_secs(25),rx).await.unwrap().unwrap();
+    assert_eq!(out.status,"done","{:?}",out.error);
+    let requests=requests.lock().unwrap().clone();
+    let children:Vec<_>=requests.iter().filter(|b|b["messages"].as_array().unwrap().iter().any(|m|m["content"].as_str().unwrap_or("").contains("ROLE_WORK_MARKER"))).collect();
+    assert_eq!(children.len(),2,"{requests:?}");
+    assert_eq!(children[0]["model"],"selected");
+    assert_eq!(children[1]["model"],"mock");
+    for child in children { assert!(child["tools"].as_array().unwrap().iter().all(|t| !matches!(t["function"]["name"].as_str(),Some("delegate_task"|"delegate_agent")))); }
+    let events=run.subscribe(0);pin_mut!(events);let mut started=0;
+    while let Some(e)=events.next().await {if e.kind=="subagent.started" {started+=1;}if e.is_end(){break;}}
+    assert_eq!(started,2);
+    let mut tx=db::tenant_tx(&st.db,owner).await.unwrap();
+    let projects:Vec<Uuid>=sqlx::query_scalar("SELECT project_id FROM conversations WHERE parent_conversation_id=$1").bind(conv.id).fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(projects,vec![project,project]);
+}
+
+#[tokio::test]
+async fn consult_role_has_read_only_tools_and_inherits_chat_policy() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(db) = pool().await else { return };
+    let owner = user(&db, "consult-role-read").await;
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded = requests.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body):Json<Value>| {
+        let recorded = recorded.clone();
+        async move {
+            recorded.lock().unwrap().push(body.clone());
+            let child = body["messages"].as_array().unwrap().iter().any(|m|m["content"].as_str().unwrap_or("").contains("ROLE_WORK_MARKER"));
+            if child {
+                if body["model"] == "selected" { return (axum::http::StatusCode::BAD_REQUEST, "selected model unsupported").into_response(); }
+                return sse(content_chunks("Local worker verified the requested fixture.", 30));
+            }
+            if body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool" {
+                sse(content_chunks("Parent verified the worker report.", 30))
+            } else { sse(tool_call("delegate_agent",json!({"role":"coder","mode":"consult","prompt":"Check the fixture"}))) }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+    let st = test_state(db,addr).await;
+    let mut tx = db::tenant_tx(&st.db,owner).await.unwrap();
+    crate::roles::list(&mut tx,owner).await.unwrap();
+    sqlx::query("UPDATE user_roles SET models=ARRAY['current','local'],mode='consult',instructions='ROLE_WORK_MARKER' WHERE name='coder'").execute(&mut *tx).await.unwrap();
+    let project = db::new_id();
+    let root = format!("/workspace/projects/{project}");
+    sqlx::query("INSERT INTO projects(id,owner_id,name,kind,workspace_root) VALUES($1,$2,'Role fixture','sandbox',$3)").bind(project).bind(owner).bind(&root).execute(&mut *tx).await.unwrap();
+    let context = crate::projects::execution::resolve(&mut tx,project).await.unwrap();
+    let conv = crate::store::create_conversation(&mut tx,owner,None,"selected",None).await.unwrap();
+    sqlx::query("UPDATE conversations SET project_id=$2,tool_approval_mode='auto' WHERE id=$1").bind(conv.id).bind(project).execute(&mut *tx).await.unwrap();
+    let msg = crate::store::insert_user_message(&mut tx,owner,conv.id,None,"Use the coder for the fixture").await.unwrap();
+    let id = db::new_id();
+    let asst = crate::store::begin_assistant(&mut tx,owner,conv.id,msg.id,"selected",id,None).await.unwrap();
+    tx.commit().await.unwrap();
+    let (done,rx) = tokio::sync::oneshot::channel();
+    let run = crate::runs::spawn(st.clone(),crate::runs::RunSpec {
+        run_id:id,owner,conversation_id:conv.id,assistant_message_id:asst,model:"selected".into(),
+        history:vec![crate::engine::ChatMessage::new("user","Use the coder for the fixture")],branch_ids:vec![msg.id],needs_title:false,
+        tools:true,sandbox:true,created:json!({}),remote:None,project:Some(context),rag_scope:None,
+        autonomy:super::RunCtx { budget:super::Budget {max_steps:4,max_tokens:None,max_seconds:Some(20)},done:Some(done),..Default::default() }
+    });
+    let out=tokio::time::timeout(Duration::from_secs(25),rx).await.unwrap().unwrap();
+    assert_eq!(out.status,"done","{:?}",out.error);
+    let requests=requests.lock().unwrap().clone();
+    let children:Vec<_>=requests.iter().filter(|b|b["messages"].as_array().unwrap().iter().any(|m|m["content"].as_str().unwrap_or("").contains("ROLE_WORK_MARKER"))).collect();
+    assert_eq!(children.len(),2,"{requests:?}");
+    assert_eq!(children[0]["model"],"selected");
+    assert_eq!(children[1]["model"],"mock");
+    for child in children {
+        let names:Vec<_>=child["tools"].as_array().unwrap().iter().map(|t|t["function"]["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"read_file") && names.contains(&"list_files"),"{names:?}");
+        assert!(names.iter().all(|name|crate::task_status::consult_tool(name)),"{names:?}");
+        assert!(child["tools"].as_array().unwrap().iter().all(|t| !matches!(t["function"]["name"].as_str(),Some("delegate_task"|"delegate_agent")))); }
+    let events=run.subscribe(0);pin_mut!(events);let mut started=0;
+    while let Some(e)=events.next().await {if e.kind=="subagent.started" {started+=1;}if e.is_end(){break;}}
+    assert_eq!(started,2);
+    let mut tx=db::tenant_tx(&st.db,owner).await.unwrap();
+    let projects:Vec<Uuid>=sqlx::query_scalar("SELECT project_id FROM conversations WHERE parent_conversation_id=$1").bind(conv.id).fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(projects,vec![project,project]);
+    let modes:Vec<String>=sqlx::query_scalar("SELECT tool_approval_mode FROM conversations WHERE parent_conversation_id=$1").bind(conv.id).fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(modes,vec!["auto","auto"]);
+}
+
+#[tokio::test]
+async fn descriptive_titles_survive_failed_replies_and_preserve_manual_names() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(db) = pool().await else { return };
+    let handler = post(|Json(body): Json<Value>| async move {
+        let prompt = body["messages"].as_array().unwrap().iter().rev()
+            .find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
+        if body["stream"] == true {
+            if prompt == "FAIL_REPLY" { return axum::http::StatusCode::BAD_GATEWAY.into_response(); }
+            return sse(content_chunks("Reply complete", 20));
+        }
+        assert_eq!(body["max_tokens"], 1024);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let title = if prompt.contains("EMPTY_TITLE") { "" } else { "Platform Implementation Review" };
+        Json(json!({"choices":[{"message":{"content":title}}]})).into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/chat/completions", handler)).await.unwrap(); });
+    let st = test_state_with(db.clone(), addr, 2, None, "none", false).await;
+    let owner = user(&db, "descriptive-titles").await;
+    for (prompt, manual, expected, status) in [
+        ("Please inspect my platform", false, Some("Platform Implementation Review"), "done"),
+        ("FAIL_REPLY", false, Some("Platform Implementation Review"), "failed"),
+        ("EMPTY_TITLE", false, None, "done"),
+        ("Please inspect my platform", true, Some("My chosen name"), "done"),
+    ] {
+        let (run, id) = start_run(&st, owner, prompt, true, Default::default()).await;
+        if manual {
+            let mut tx = db::tenant_tx(&db, owner).await.unwrap();
+            sqlx::query("UPDATE conversations SET title='My chosen name' WHERE id=(SELECT conversation_id FROM runs WHERE id=$1)")
+                .bind(id).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(5), run_ended(&run)).await.unwrap();
+        assert_eq!(ended["status"], status);
+        let mut tx = db::tenant_tx(&db, owner).await.unwrap();
+        let title: Option<String> = sqlx::query_scalar("SELECT c.title FROM conversations c JOIN runs r ON r.conversation_id=c.id WHERE r.id=$1")
+            .bind(id).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(title.as_deref(), expected);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn live_progress_and_final_summary_are_streamed_and_saved() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(db) = pool().await else { return };
+    let owner = user(&db, "live-progress").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+            let messages = body["messages"].as_array().unwrap();
+            assert!(messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().is_some_and(|s| s.contains("Keep the user informed during tool work"))));
+            if messages.last().unwrap()["role"] == "tool" {
+                return sse(content_chunks("The check is complete. No files were changed.", 30));
+            }
+            let mut chunks = vec![
+                json!({"choices":[{"delta":{"reasoning":"Checking available skills."}}]}),
+                json!({"choices":[{"delta":{"content":"I will check the available skills before choosing the next step."}}]}),
+            ];
+            chunks.extend(tool_call("skills_list", json!({})));
+            sse(chunks)
+        }))).await.unwrap();
+    });
+    let st = test_state(db.clone(), addr).await;
+    let (run, id) = start_run(&st, owner, "Check available skills", false, Default::default()).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), run_ended(&run)).await.unwrap()["status"], "done");
+    let mut tx = db::tenant_tx(&db, owner).await.unwrap();
+    let (content, thinking): (String,String) = sqlx::query_as("SELECT m.content,m.thinking FROM messages m JOIN runs r ON r.assistant_message_id=m.id WHERE r.id=$1")
+        .bind(id).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(content, "I will check the available skills before choosing the next step.\n\nThe check is complete. No files were changed.");
+    assert_eq!(thinking, "Checking available skills.");
+    let events = run.subscribe(0); pin_mut!(events);
+    let mut text = String::new(); let mut thoughts = String::new();
+    while let Some(event) = events.next().await {
+        if event.kind == "message.delta" { text.push_str(event.data["text"].as_str().unwrap()); }
+        if event.kind == "thinking.delta" { thoughts.push_str(event.data["text"].as_str().unwrap()); }
+    }
+    assert_eq!(text, content); assert_eq!(thoughts, thinking);
+    server.abort();
 }

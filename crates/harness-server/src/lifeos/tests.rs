@@ -102,7 +102,7 @@ async fn state(pool: sqlx::PgPool, base: &str) -> AppState {
     let autonomy = crate::autonomy::Hub::new(&pool).await.unwrap();
     AppState(Arc::new(crate::Inner { engine: engine::Engine::new(&cfg).unwrap(), cfg, db: pool,
         http: reqwest::Client::new(), access: None, tailscale: None, login_throttle: Default::default(), runs: Default::default(),
-        engine_slots: engine_sched::Scheduler::new(1), learning, advisor: Default::default(), autonomy, captures: Default::default(), google: None, apple: None, sandboxes: None, rag: None, sbx,
+        engine_slots: engine_sched::Scheduler::new(1), learning, whatsapp: Default::default(), advisor: Default::default(), autonomy, captures: Default::default(), google: None, apple: None, sandboxes: None, rag: None, sbx,
         events: Default::default(), approvals: Default::default(), agents: Default::default() }))
 }
 
@@ -222,7 +222,7 @@ async fn memory_validity_forget_undo_and_durable_taint() {
     memory::set_validity(&mut tx,entry.id,None,Some(now)).await.unwrap();
     assert!(memory::active_valid(&mut tx,None,None).await.unwrap().is_empty());
     memory::set_validity(&mut tx,entry.id,Some(now+chrono::Duration::days(1)),None).await.unwrap();
-    assert!(memory::ranked(&mut tx,"").await.unwrap().is_empty());
+    assert!(memory::ranked(&mut tx,"",None).await.unwrap().is_empty());
     memory::set_validity(&mut tx,entry.id,Some(now),None).await.unwrap();
     let pending = changes::apply_or_stage(&mut tx,a,Change::MemoryAdd{store:"memory".into(),content:"Future replacement fact.".into()},&Source{origin:"import",require_approval:true,..Default::default()}).await.unwrap();
     let change = changes::apply_or_stage(&mut tx,a,Change::MemoryReplace{id:entry.id,store:"memory".into(),old:entry.content.clone(),new:"Future replacement fact.".into()},&Source{origin:"user",..Default::default()}).await.unwrap();
@@ -385,6 +385,14 @@ async fn actual_http_contract_import_nulls_feedback_and_owner_auth() {
     assert_eq!(mem.status(),201); let mem:Value=mem.json().await.unwrap(); let path=format!("/v1/memory/{}",mem["id"].as_str().unwrap());
     let clear:Value=request(&client,&server.base,&token,Method::PATCH,&path,json!({"valid_until":null})).await.json().await.unwrap(); assert!(clear["valid_until"].is_null());
     assert_eq!(request(&client,&server.base,&token,Method::GET,&path,Value::Null).await.status(),200);
+    // Moving a memory into a project and back; someone else's project stays invisible.
+    let proj=db::new_id();
+    let mut ptx=db::tenant_tx(&pool,a).await.unwrap();
+    sqlx::query("INSERT INTO projects (id, owner_id, name, kind, workspace_root) VALUES ($1, $2, 'Trip', 'sandbox', '/workspace/projects/' || $1::text)").bind(proj).bind(a).execute(&mut *ptx).await.unwrap(); ptx.commit().await.unwrap();
+    let moved:Value=request(&client,&server.base,&token,Method::PATCH,&path,json!({"project_id":proj})).await.json().await.unwrap(); assert_eq!(moved["project_id"],json!(proj));
+    let back:Value=request(&client,&server.base,&token,Method::PATCH,&path,json!({"project_id":null})).await.json().await.unwrap(); assert!(back["project_id"].is_null());
+    let other_mem=request(&client,&server.base,&other,Method::POST,"/v1/memory",json!({"content":"Not allowed in a foreign project"})).await.json::<Value>().await.unwrap();
+    assert_eq!(request(&client,&server.base,&other,Method::PATCH,&format!("/v1/memory/{}",other_mem["id"].as_str().unwrap()),json!({"project_id":proj})).await.status(),404);
     assert_eq!(request(&client,&server.base,&token,Method::DELETE,&format!("{path}?permanent=true"),Value::Null).await.status(),204);
     assert_eq!(request(&client,&server.base,&token,Method::GET,"/v1/memory/export",Value::Null).await.status(),200);
     cleanup(&pool,&[a,b]).await;

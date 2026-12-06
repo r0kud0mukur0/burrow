@@ -79,7 +79,7 @@ fn clip(s: &str, n: usize) -> String {
 
 /// Engine call on the learning class: waits for an idle engine and retries
 /// whenever an interactive request preempts it. Gives up after `deadline`.
-pub(super) async fn complete_low_priority(state: &AppState, model: &str, messages: &[ChatMessage], max_tokens: u32, deadline: Duration) -> anyhow::Result<String> {
+pub(crate) async fn complete_low_priority(state: &AppState, model: &str, messages: &[ChatMessage], max_tokens: u32, deadline: Duration) -> anyhow::Result<String> {
     let expires = Instant::now() + deadline;
     loop {
         let permit = tokio::select! {

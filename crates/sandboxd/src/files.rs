@@ -192,8 +192,12 @@ impl Fs {
                 }
                 self.create_dirs(&root)?;
                 let real=self.contained(&root)?;
-                if real!=root {return Err(ProtoError::new(ErrorCode::OutsideWorkspace,"scope root cannot follow a symlink"));}
-                Fs {root:real}.run(*op)
+                // The configured workspace may itself be a trusted image alias
+                // (/workspace -> persistent /sandbox/workspace). Project paths
+                // beneath that boundary must still contain no symlink aliases.
+                let expected=self.real_root()?.join(root.strip_prefix(&self.root).unwrap());
+                if real!=expected {return Err(ProtoError::new(ErrorCode::OutsideWorkspace,"scope root cannot follow a symlink"));}
+                Fs {root}.run(*op)
             }
             FileOp::Read(r) => self.read(r),
             FileOp::Write(w) => self.write(w),
@@ -467,6 +471,20 @@ mod tests {
         assert_eq!(fs.run(FileOp::Scoped(rel(&fs,"alias/new"),Box::new(FileOp::List("".into())))).unwrap_err().code,ErrorCode::OutsideWorkspace);
         assert!(!d.path().join("projects/b/new").exists(),"invalid scope cannot create through an alias");
         assert_eq!(std::fs::read_to_string(d.path().join("projects/b/secret")).unwrap(),"other");
+    }
+
+    #[test]
+    fn trusted_workspace_alias_preserves_project_boundaries() {
+        let d=tempfile::tempdir().unwrap();
+        let real=d.path().join("persistent");std::fs::create_dir(&real).unwrap();
+        let alias=d.path().join("workspace");std::os::unix::fs::symlink(&real,&alias).unwrap();
+        let fs=Fs{root:alias};let root=rel(&fs,"projects/a");
+        let scoped=|op|FileOp::Scoped(root.clone(),Box::new(op));
+        fs.run(scoped(FileOp::Write(FileWriteRequest{path:format!("{root}/file"),data:"safe".into(),mode:WriteMode::Truncate,create_dirs:true,permissions:None}))).unwrap();
+        assert!(fs.run(scoped(FileOp::Read(FileReadRequest{path:format!("{root}/file"),offset:0,len:None}))).is_ok());
+        assert_eq!(fs.run(scoped(FileOp::Read(FileReadRequest{path:"../b/file".into(),offset:0,len:None}))).unwrap_err().code,ErrorCode::OutsideWorkspace);
+        std::os::unix::fs::symlink(real.join("projects/a"),real.join("alias")).unwrap();
+        assert_eq!(fs.run(FileOp::Scoped(rel(&fs,"alias"),Box::new(FileOp::List("".into())))).unwrap_err().code,ErrorCode::OutsideWorkspace);
     }
 
     #[test]

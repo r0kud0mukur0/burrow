@@ -72,6 +72,12 @@ pub async fn curate_user(db: &sqlx::PgPool, owner: Uuid) -> anyhow::Result<Value
     let now = Utc::now();
     let actor = skills::Actor { kind: "curator", evidence: json!({ "run_at": now }) };
 
+    // New skills join their tool group (and its on/off choice) once the person uses groups.
+    let uses_groups: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM skill_groups)").fetch_one(&mut *tx).await?;
+    if uses_groups {
+        super::groups::auto_group(&mut tx, owner).await?;
+    }
+
     // ---- skills
     let (mut marked_stale, mut archived, mut reactivated, mut checked) = (Vec::new(), Vec::new(), Vec::new(), 0);
     for s in skills::list(&mut tx, false).await? {

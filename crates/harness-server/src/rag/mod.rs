@@ -533,25 +533,13 @@ impl Rag {
         Ok(Augmentation { sources, injected: true, private })
     }
 
-    /// Whether the user can see any knowledge base (offer kb_search even without attachments).
-    pub async fn has_knowledge(&self, viewer: Uuid) -> bool {
-        async {
-            let mut tx = db::tenant_tx(&self.db, viewer).await?;
-            let n: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM knowledge_bases)").fetch_one(&mut *tx).await?;
-            tx.commit().await?;
-            anyhow::Ok(n)
-        }
-        .await
-        .unwrap_or(false)
-    }
-
     // ---------- agent tools ----------
 
     pub fn tool_definitions() -> Vec<Value> {
         vec![
             json!({ "type": "function", "function": {
                 "name": "kb_search",
-                "description": "Search the user's documents: files attached to this chat and the knowledge bases they own or that were shared with them. \
+                "description": "Search documents attached to this chat or pinned to this chat or its project. \
                                 Returns numbered excerpts with file ids; cite them like [1]. Use read_document to read more of a file.",
                 "parameters": { "type": "object", "properties": {
                     "query": { "type": "string", "description": "What to look for (any language)" },
@@ -559,7 +547,7 @@ impl Rag {
                 }, "required": ["query"] } } }),
             json!({ "type": "function", "function": {
                 "name": "read_document",
-                "description": "Read the extracted text of one of the user's documents by file id (from kb_search or the attached documents). \
+                "description": "Read the extracted text of a document attached to this chat or pinned to this chat or its project, by file id. \
                                 Long files come back in parts: pass page (PDF page number) or offset (character offset) to continue.",
                 "parameters": { "type": "object", "properties": {
                     "file_id": { "type": "string" },
@@ -581,11 +569,12 @@ impl Rag {
                 let ids: Vec<Uuid> = match args["knowledge_id"].as_str().filter(|s| !s.is_empty()) {
                     Some(kb) => {
                         let kb: Uuid = kb.parse().context("knowledge_id is not a valid id")?;
+                        anyhow::ensure!(scope.knowledge.contains(&kb), "knowledge base is not attached to this chat or project");
                         sqlx::query_scalar("SELECT file_id FROM knowledge_files WHERE kb_id = $1").bind(kb).fetch_all(&mut *tx).await?
                     }
                     None => sqlx::query_scalar(
                         "SELECT id FROM files WHERE kind = 'document' AND (id = ANY($1)
-                            OR id IN (SELECT file_id FROM knowledge_files WHERE kb_id = ANY($2) OR kb_id IN (SELECT id FROM knowledge_bases)))",
+                            OR id IN (SELECT file_id FROM knowledge_files WHERE kb_id = ANY($2)))",
                     )
                     .bind(&scope.files)
                     .bind(&scope.knowledge)
@@ -617,9 +606,11 @@ impl Rag {
                 let id: Uuid = args["file_id"].as_str().context("missing argument \"file_id\"")?.trim().parse().context("file_id is not a valid id")?;
                 let mut tx = db::tenant_tx(&self.db, owner).await?;
                 let row: Option<(String, Option<String>, String, Option<String>)> =
-                    sqlx::query_as("SELECT name, text, status, error FROM files WHERE id = $1").bind(id).fetch_optional(&mut *tx).await?;
+                    sqlx::query_as("SELECT name, text, status, error FROM files WHERE id = $1
+                        AND (id = ANY($2) OR id IN (SELECT file_id FROM knowledge_files WHERE kb_id = ANY($3)))")
+                        .bind(id).bind(&scope.files).bind(&scope.knowledge).fetch_optional(&mut *tx).await?;
                 tx.commit().await?;
-                let (name, text, status, error) = row.ok_or_else(|| anyhow!("no such file"))?;
+                let (name, text, status, error) = row.ok_or_else(|| anyhow!("document is not available in this chat or project"))?;
                 let text = match (text, status.as_str()) {
                     (Some(t), _) => t,
                     (None, "processing") => bail!("{name} is still being processed; try again shortly"),

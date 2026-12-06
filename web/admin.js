@@ -1,7 +1,7 @@
-// Admin modal: users, usage, groups, invites, Google sign-in settings and audit.
+// Admin modal: users, usage, groups, invites, Google sign-in settings, models offered, audit and feedback.
 
-import { request } from './api.js';
-import { h, toast, openModal, confirmDialog, copyText, formatDate, debounce } from './ui.js';
+import { request, fetchBlob, blobToDataUrl } from './api.js';
+import { h, toast, openModal, confirmDialog, copyText, formatDate, debounce, readableText, switchControl } from './ui.js';
 
 const TABS = [
   { id: 'users', label: 'Users' },
@@ -9,7 +9,9 @@ const TABS = [
   { id: 'groups', label: 'Groups' },
   { id: 'invites', label: 'Invites' },
   { id: 'signin', label: 'Sign-in' },
+  { id: 'models', label: 'Models' },
   { id: 'audit', label: 'Audit' },
+  { id: 'feedback', label: 'Feedback' },
 ];
 
 function ensureStyles() {
@@ -50,7 +52,7 @@ function detailText(detail) {
   if (detail === undefined || detail === null || detail === '') return '';
   if (typeof detail === 'string') return detail;
   try {
-    return JSON.stringify(detail);
+    return readableText(detail);
   } catch {
     return String(detail);
   }
@@ -867,6 +869,141 @@ export function openAdmin({ currentUser, container = null, section = 'users' } =
     return { el, load };
   }
 
+  function modelsView() {
+    const el = panel('models', 'Models');
+    const status = h('p', { class: 'muted small', text: 'Loading…' });
+    const body = h('div', { class: 'admin-models' });
+    const cloud = h('section', { class: 'admin-section admin-cloud-apis' });
+    el.append(cloud, status, body);
+
+    // "Allow cloud APIs": whether people may add their own API keys (OpenRouter, OpenAI…).
+    async function loadCloud() {
+      try {
+        const settings = await request('/v1/admin/settings/cloud-apis');
+        const control = switchControl('Allow cloud APIs', settings?.enabled !== false, async (on, input) => {
+          input.disabled = true;
+          try {
+            const saved = await request('/v1/admin/settings/cloud-apis', { method: 'PUT', body: { enabled: on } });
+            input.checked = saved?.enabled !== false;
+            toast(input.checked ? 'Cloud APIs allowed' : 'Cloud APIs switched off', 'info');
+          } catch (error) {
+            input.checked = !on;
+            toast(errorText(error));
+          } finally { input.disabled = false; }
+        }, { help: 'Lets people add their own API keys for services like OpenRouter or OpenAI in Settings › Cloud APIs. When off, their keys are kept but not used.' });
+        cloud.replaceChildren(h('h3', { class: 'admin-subhead', text: 'Cloud APIs' }), control);
+      } catch (error) {
+        cloud.replaceChildren(h('h3', { class: 'admin-subhead', text: 'Cloud APIs' }), h('p', { class: 'muted small', text: errorText(error) }));
+      }
+    }
+
+    function modelsContent(saved, all, allError) {
+      // The offered list, in picker order: { id, name, group }.
+      let offered = (Array.isArray(saved?.models) ? saved.models : []).map((m) => ({ id: m.id, name: m.name || '', group: m.group || '' }));
+      const byId = new Map(all.map((m) => [m.id, m]));
+      const offeredList = h('div', { class: 'admin-models-offered' });
+      const count = h('span', { class: 'muted small' });
+      const search = h('input', { class: 'input admin-search', type: 'search', placeholder: 'Search all models', 'aria-label': 'Search all models', autocomplete: 'off' });
+      const results = h('div', { class: 'admin-models-results', role: 'group', 'aria-label': 'All models' });
+      const save = h('button', { class: 'btn primary', type: 'button', text: 'Save' });
+      const reset = h('button', { class: 'btn', type: 'button', text: 'Use the automatic list' });
+
+      const has = (id) => offered.some((m) => m.id === id);
+      function add(id) { if (!has(id)) offered.push({ id, name: '', group: '' }); renderOffered(); renderResults(); }
+      function remove(id) { offered = offered.filter((m) => m.id !== id); renderOffered(); renderResults(); }
+      function move(index, by) {
+        const to = index + by;
+        if (to < 0 || to >= offered.length) return;
+        [offered[index], offered[to]] = [offered[to], offered[index]];
+        renderOffered();
+        offeredList.querySelectorAll('.admin-model-row')[to]?.querySelector(by < 0 ? '[data-move="up"]' : '[data-move="down"]')?.focus();
+      }
+
+      function renderOffered() {
+        count.textContent = offered.length ? `${offered.length} offered` : 'None offered: the picker shows the default, recently used and local models.';
+        offeredList.replaceChildren(...offered.map((m, index) => {
+          const info = byId.get(m.id);
+          const name = h('input', { class: 'input', type: 'text', value: m.name, maxlength: '80', placeholder: info?.name || 'Display name', 'aria-label': `Display name for ${m.id}`, oninput: (e) => { m.name = e.target.value; } });
+          const group = h('input', { class: 'input', type: 'text', value: m.group, maxlength: '80', placeholder: info?.group || 'Group', 'aria-label': `Group for ${m.id}`, oninput: (e) => { m.group = e.target.value; } });
+          return h('div', { class: 'admin-model-row' },
+            h('div', { class: 'admin-model-id' },
+              h('span', { class: 'mono', text: m.id }),
+              info || !all.length ? null : h('span', { class: 'badge warn', text: 'Not listed by the provider' })),
+            name, group,
+            h('div', { class: 'admin-row-actions' },
+              h('button', { class: 'btn small', type: 'button', text: '↑', title: 'Move up', 'aria-label': `Move ${m.id} up`, dataset: { move: 'up' }, disabled: index === 0, onclick: () => move(index, -1) }),
+              h('button', { class: 'btn small', type: 'button', text: '↓', title: 'Move down', 'aria-label': `Move ${m.id} down`, dataset: { move: 'down' }, disabled: index === offered.length - 1, onclick: () => move(index, 1) }),
+              h('button', { class: 'btn small danger', type: 'button', text: 'Remove', 'aria-label': `Stop offering ${m.id}`, onclick: () => remove(m.id) })));
+        }));
+      }
+
+      function renderResults() {
+        const terms = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+        const match = all.filter((m) => terms.every((t) => [m.id, m.name, m.group, m.provider].filter(Boolean).join(' ').toLowerCase().includes(t)));
+        const shown = match.slice(0, 200);
+        const rows = shown.map((m) => h('label', { class: 'admin-model-pick' },
+          h('input', { type: 'checkbox', checked: has(m.id), onchange: (e) => (e.target.checked ? add(m.id) : remove(m.id)) }),
+          h('span', { class: 'admin-model-pick-text' },
+            h('span', { text: m.effort ? `${m.name} ${m.effort}` : (m.name || m.id) }),
+            h('span', { class: 'mono muted small', text: m.group ? `${m.group} · ${m.id}` : m.id }))));
+        const typed = search.value.trim();
+        if (typed && !byId.has(typed) && !has(typed) && !/\s/.test(typed)) {
+          rows.push(h('button', { class: 'btn small', type: 'button', text: `Add “${typed}” by id`, onclick: () => { add(typed); search.value = ''; renderResults(); } }));
+        }
+        if (!rows.length) rows.push(h('p', { class: 'muted small', text: allError ? `Couldn't list the provider's models: ${allError}` : 'No models match.' }));
+        if (match.length > shown.length) rows.push(h('p', { class: 'muted small', text: `Showing ${shown.length} of ${match.length}. Keep typing to narrow the list.` }));
+        results.replaceChildren(...rows);
+      }
+
+      async function store(models) {
+        save.disabled = reset.disabled = true;
+        try {
+          const result = await request('/v1/admin/settings/models', { method: 'PUT', body: { models } });
+          offered = (result?.models || []).map((m) => ({ id: m.id, name: m.name || '', group: m.group || '' }));
+          renderOffered(); renderResults();
+          toast(offered.length ? 'Models saved. Reload Burrow to see them in the picker.' : 'The picker uses the automatic list again.', 'info');
+        } catch (error) {
+          toast(errorText(error));
+        } finally { save.disabled = reset.disabled = false; }
+      }
+      save.addEventListener('click', () => store(offered.map((m) => ({ id: m.id, name: m.name.trim() || null, group: m.group.trim() || null }))));
+      reset.addEventListener('click', async () => {
+        if (!await confirmDialog({ title: 'Use the automatic list?', message: 'This clears the offered models. The picker then shows the default model, recently used models and local models.', confirmLabel: 'Clear list', danger: false })) return;
+        store([]);
+      });
+      search.addEventListener('input', debounce(renderResults, 120));
+      renderOffered();
+      renderResults();
+
+      return h('div', { class: 'admin-models-body' },
+        h('p', { class: 'muted small', text: 'Choose the models people see in the model picker, in this order. Leave a name or group empty to use the suggestion. Everyone can still search every model with More models…' }),
+        h('section', { class: 'admin-section' },
+          h('h3', { class: 'admin-subhead', text: 'Offered' }), count, offeredList,
+          h('div', { class: 'admin-toolbar admin-models-actions' }, save, reset)),
+        h('section', { class: 'admin-section' },
+          h('h3', { class: 'admin-subhead', text: 'All models' }),
+          h('div', { class: 'admin-toolbar' }, search), results));
+    }
+
+    async function load() {
+      status.hidden = false;
+      status.textContent = 'Loading…';
+      loadCloud();
+      try {
+        const [saved, all] = await Promise.all([
+          request('/v1/admin/settings/models'),
+          request('/v1/models', { query: { all: 1 } }).then((r) => ({ data: Array.isArray(r?.data) ? r.data : [] }), (e) => ({ data: [], error: errorText(e) })),
+        ]);
+        body.replaceChildren(modelsContent(saved || {}, all.data, all.error));
+        status.hidden = true;
+      } catch (error) {
+        status.textContent = errorText(error);
+      }
+    }
+
+    return { el, load };
+  }
+
   function auditView() {
     const el = panel('audit', 'Audit');
     const status = h('p', { class: 'muted small', text: 'Loading…' });
@@ -913,12 +1050,130 @@ export function openAdmin({ currentUser, container = null, section = 'users' } =
     return { el, load };
   }
 
+  function feedbackView() {
+    const el = panel('feedback', 'Feedback');
+    const filter = h('select', { class: 'input admin-feedback-filter', 'aria-label': 'Show' },
+      ...[['', 'All'], ['new', 'New'], ['seen', 'Seen'], ['resolved', 'Resolved']].map(([value, text]) => h('option', { value, text })));
+    filter.value = 'new';
+    const reload = h('button', { class: 'btn', type: 'button', text: 'Refresh', onclick: () => load() });
+    const status = h('p', { class: 'muted small', text: 'Loading…' });
+    const list = h('div', { class: 'admin-feedback-list' });
+    el.append(
+      h('p', { class: 'muted small', text: 'What people sent with the Feedback button, newest first. Sections are shown as text; the HTML snippet is never rendered. From a terminal: burrow admin feedback list.' }),
+      h('div', { class: 'admin-toolbar' }, filter, reload), status, list);
+    filter.addEventListener('change', () => load());
+
+    function statusBadge(value) {
+      return h('span', { class: `badge feedback-status ${value}`, text: value });
+    }
+
+    function thumbnails(item) {
+      if (!item.images?.length) return null;
+      const row = h('div', { class: 'admin-feedback-thumbs' });
+      for (const img of item.images) {
+        const link = h('a', { class: 'admin-feedback-thumb', href: '#', title: img.name || 'Picture', 'aria-label': `Open ${img.name || 'picture'}` },
+          h('span', { class: 'muted tiny', text: img.missing ? 'Deleted' : '…' }));
+        row.append(link);
+        if (img.missing) continue;
+        let blob = null;
+        fetchBlob(img.url).then(async (b) => {
+          blob = b;
+          link.replaceChildren(h('img', { src: await blobToDataUrl(b), alt: img.name || 'Attached picture' }));
+        }).catch((error) => { link.replaceChildren(h('span', { class: 'muted tiny', text: errorText(error) })); });
+        link.addEventListener('click', (event) => {
+          event.preventDefault();
+          if (!blob) return;
+          // A blob: URL opened as its own page; the app page's CSP doesn't apply there.
+          const url = URL.createObjectURL(blob);
+          window.open(url, '_blank', 'noopener');
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        });
+      }
+      return row;
+    }
+
+    function sectionBlock(s) {
+      if (!s) return null;
+      const rect = s.rect && typeof s.rect === 'object'
+        ? `${Math.round(s.rect.width || 0)}×${Math.round(s.rect.height || 0)} at ${Math.round(s.rect.x || 0)},${Math.round(s.rect.y || 0)}` : '';
+      return h('div', { class: 'admin-feedback-section' },
+        h('div', { class: 'admin-feedback-label', text: 'Section' }),
+        h('code', { class: 'admin-feedback-selector', text: s.selector || '—' }),
+        s.text ? h('p', { class: 'admin-feedback-excerpt', text: s.text.length > 400 ? `${s.text.slice(0, 399)}…` : s.text }) : null,
+        rect ? h('p', { class: 'muted tiny', text: rect }) : null,
+        s.html ? h('details', {}, h('summary', { class: 'muted small', text: 'HTML snippet (as text)' }), h('pre', { class: 'admin-feedback-html', text: s.html })) : null);
+    }
+
+    function pageLink(item) {
+      if (!item.page) return null;
+      if (item.client === 'web' && item.page.startsWith('/') && !item.page.startsWith('//')) {
+        return h('a', { class: 'admin-feedback-page', href: item.page, target: '_blank', rel: 'noopener', text: item.page });
+      }
+      return h('span', { class: 'admin-feedback-page', text: item.page });
+    }
+
+    function card(item) {
+      const note = h('textarea', { class: 'input admin-feedback-note', rows: '2', maxlength: '4000', placeholder: 'Note (the author sees it)', 'aria-label': 'Admin note' });
+      note.value = item.admin_note || '';
+      const save = async (patch, button) => {
+        if (button) button.disabled = true;
+        try {
+          const updated = await request(`/v1/admin/feedback/${encodeURIComponent(item.id)}`, { method: 'PATCH', body: patch });
+          node.replaceWith(card(updated));
+          toast('Saved', 'info');
+        } catch (error) { toast(errorText(error)); if (button) button.disabled = false; }
+      };
+      const action = (label, value) => item.status === value ? null
+        : h('button', { class: 'btn small', type: 'button', text: label, onclick: (event) => save({ status: value }, event.currentTarget) });
+      const who = item.author?.name || item.author?.email || 'Someone';
+      const meta = [item.client, item.app_version, item.viewport?.width ? `${item.viewport.width}×${item.viewport.height}` : ''].filter(Boolean).join(' · ');
+      const node = h('article', { class: `admin-feedback-card status-${item.status}` },
+        h('header', { class: 'admin-feedback-head' },
+          statusBadge(item.status),
+          h('strong', { class: 'admin-feedback-who', text: who, title: item.author?.email || '' }),
+          h('span', { class: 'muted tiny', text: formatStamp(item.created_at) }),
+          h('span', { class: 'muted tiny', text: meta })),
+        pageLink(item),
+        h('p', { class: 'admin-feedback-message', text: item.message }),
+        sectionBlock(item.section),
+        thumbnails(item),
+        h('div', { class: 'admin-feedback-actions' },
+          action('Mark seen', 'seen'), action('Resolve', 'resolved'), action('Reopen', 'new'),
+          h('span', { class: 'muted tiny admin-feedback-id', text: item.id })),
+        h('div', { class: 'admin-feedback-noterow' }, note,
+          h('button', { class: 'btn small', type: 'button', text: 'Save note', onclick: (event) => save({ admin_note: note.value }, event.currentTarget) })));
+      return node;
+    }
+
+    async function load() {
+      status.hidden = false;
+      status.textContent = 'Loading…';
+      try {
+        const result = await request('/v1/admin/feedback', { query: { status: filter.value || 'all', limit: 200 } });
+        const items = Array.isArray(result?.data) ? result.data : [];
+        const counts = result?.counts || {};
+        for (const option of filter.options) {
+          const n = option.value ? counts[option.value] : Object.values(counts).reduce((a, b) => a + Number(b || 0), 0);
+          option.textContent = `${option.value ? option.value[0].toUpperCase() + option.value.slice(1) : 'All'} (${number(n)})`;
+        }
+        list.replaceChildren(...(items.length ? items.map(card) : [h('p', { class: 'muted small', text: 'No feedback here.' })]));
+        status.hidden = true;
+      } catch (error) {
+        status.textContent = errorText(error);
+      }
+    }
+
+    return { el, load };
+  }
+
   const views = new Map([
     ['users', usersView()],
+    ['feedback', feedbackView()],
     ['usage', usageView()],
     ['groups', groupsView()],
     ['invites', invitesView()],
     ['signin', signinView()],
+    ['models', modelsView()],
     ['audit', auditView()],
   ]);
   const buttons = new Map();
@@ -937,7 +1192,7 @@ export function openAdmin({ currentUser, container = null, section = 'users' } =
       view.el.hidden = tabId !== id;
     }
     const view = views.get(id);
-    if (view && (!view.loaded || id === 'audit' || (id === 'groups' && groupsDirty))) {
+    if (view && (!view.loaded || id === 'audit' || id === 'feedback' || (id === 'groups' && groupsDirty))) {
       if (id === 'groups') groupsDirty = false;
       view.loaded = true;
       view.load();

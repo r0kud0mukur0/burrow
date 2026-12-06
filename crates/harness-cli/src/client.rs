@@ -135,7 +135,8 @@ impl Client {
 
     async fn req(&self, http: &reqwest::Client, method: Method, path: &str) -> reqwest::RequestBuilder {
         let direct = self.direct().await;
-        let mut r = http.request(method, format!("{}{}", self.base, path));
+        // Tells the server this is the CLI: it may stage imports but never approve them.
+        let mut r = http.request(method, format!("{}{}", self.base, path)).header("x-burrow-client", "cli");
         if !direct { r = r.headers(self.access_headers.clone()); }
         match &self.token {
             Some(t) => r.bearer_auth(t),

@@ -97,6 +97,8 @@ pub struct Outcome {
 #[derive(Debug, Default)]
 pub struct RunCtx {
     pub kind: RunKind,
+    /// Consult roles can inspect project files, never execute shell or writes.
+    pub read_only: bool,
     /// `None` = interactive lane; `Some` = background at this priority.
     pub background: Option<Priority>,
     pub budget: Budget,
@@ -155,7 +157,7 @@ impl Settings {
                 max_seconds: Some(env_num("HARNESS_JOB_MAX_SECONDS", 1800u64)),
             },
             subagent: Budget {
-                max_steps: env_num("HARNESS_SUBAGENT_MAX_STEPS", 8usize).clamp(1, 50),
+                max_steps: env_num("HARNESS_SUBAGENT_MAX_STEPS", 24usize).clamp(1, 50),
                 max_tokens: Some(env_num("HARNESS_SUBAGENT_MAX_TOKENS", 60_000u64)),
                 max_seconds: Some(env_num("HARNESS_SUBAGENT_MAX_SECONDS", 900u64)),
             },

@@ -112,6 +112,35 @@ struct HubInner {
 }
 
 impl ControlHub {
+    /// Outbound authenticated process transports; no network listener or enrollment.
+    pub fn processes() -> Result<Self> {
+        let ca = pki::generate_ca("unused process transport issuer")?;
+        Ok(Self { inner: Arc::new(HubInner {
+            sandboxes: Mutex::new(HashMap::new()), permits: Mutex::new(HashMap::new()),
+            changed: Notify::new(), issuer: Issuer::from_pem(&ca.cert_pem, &ca.key_pem)?,
+            binding: PeerBinding::Unchecked, shutdown: CancellationToken::new(),
+        }) })
+    }
+
+    /// Only call with a transport whose destination was authenticated by the
+    /// trusted provisioner. The expected identity never comes from the child.
+    pub async fn attach_process<S>(&self, vmid: u32, io: S) -> Result<SandboxHandle>
+    where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(io,
+            tokio_tungstenite::tungstenite::protocol::Role::Server, Some(ws_config())).await;
+        let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.next()).await?
+            .ok_or_else(||anyhow!("workspace closed before hello"))??;
+        let Message::Text(text) = frame else { bail!("workspace hello is not text") };
+        let hello: Hello = proto::decode(&text)?;
+        anyhow::ensure!(hello.vmid == vmid && hello.protocol == proto::PROTOCOL_VERSION,
+            "workspace identity or protocol does not match the requested workspace");
+        ws.send(Message::Text(proto::encode(&Welcome::Accepted {protocol:proto::PROTOCOL_VERSION}).into())).await?;
+        let hub = self.clone();
+        tokio::spawn(async move { if let Err(e) = run_session(ws, hello, hub).await {
+            tracing::warn!(vmid, error=%e, "workspace process transport ended");
+        }});
+        Ok(self.wait_connected(vmid, HANDSHAKE_TIMEOUT).await?)
+    }
     /// Allow one enrollment for `vmid` within `ttl`.
     pub fn allow_enrollment(&self, vmid: u32, ttl: Duration) {
         self.inner.permits.lock().unwrap().insert(vmid, Instant::now() + ttl);
@@ -699,6 +728,9 @@ impl Files<'_> {
 }
 
 impl SandboxHandle {
+    pub async fn disconnected(&self) { self.inner.closed.cancelled().await; }
+    /// Close this connection only; a replacement connection keeps running.
+    pub fn disconnect(&self) { self.inner.closed.cancel(); }
     pub fn vmid(&self) -> u32 {
         self.inner.hello.vmid
     }
@@ -809,6 +841,36 @@ fn require_scoped_files(hello:&Hello)->Result<(),SandboxError> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn process_transport_binds_identity_and_disconnects() {
+        for vmid in [2001,2002] {
+            let hub=ControlHub::processes().unwrap();
+            let (server,client)=tokio::io::duplex(8192);
+            let task=tokio::spawn(async move {
+                let mut ws=tokio_tungstenite::WebSocketStream::from_raw_socket(client,
+                    tokio_tungstenite::tungstenite::protocol::Role::Client,Some(ws_config())).await;
+                let hello=Hello {protocol:proto::PROTOCOL_VERSION,vmid,hostname:"workspace".into(),daemon_version:"test".into(),capabilities:vec![]};
+                ws.send(Message::Text(proto::encode(&hello).into())).await.unwrap();
+                let _=ws.next().await;
+                if vmid==2001 {
+                    while let Some(Ok(Message::Text(t)))=ws.next().await {
+                        let request:ToSandbox=proto::decode(&t).unwrap();
+                        if let Op::Ping=request.op {
+                            ws.send(Message::Text(proto::encode(&FromSandbox {id:request.id,event:Event::Pong}).into())).await.unwrap();
+                        }
+                    }
+                }
+            });
+            let result=hub.attach_process(2001,server).await;
+            if vmid==2001 {
+                let handle=result.unwrap();handle.ping().await.unwrap();
+                hub.disconnect(2001);
+                tokio::time::timeout(Duration::from_secs(2),handle.disconnected()).await.unwrap();
+            } else { assert!(result.is_err());assert!(hub.handle(2002).is_none()); }
+            task.abort();
+        }
+    }
 
     #[test]
     fn scoped_files_require_explicit_daemon_capability() {

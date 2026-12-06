@@ -45,6 +45,14 @@ pub enum Projects {
         /// Expected revision (default: the current one)
         #[arg(long)] revision: Option<i64>,
     },
+    /// Permanently delete an archived project (its chats move out unless --delete-chats)
+    Delete {
+        id: String,
+        /// Delete the project's chats too, instead of keeping them as ordinary chats
+        #[arg(long)] delete_chats: bool,
+        /// Skip the confirmation question
+        #[arg(long, short)] yes: bool,
+    },
     /// List project conversations
     Chats {
         id: String,
@@ -174,6 +182,32 @@ fn project_line(p: &Value) -> String {
     )
 }
 
+fn n(v: &Value, k: &str) -> i64 {
+    v.get(k).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn plural(count: i64, one: &str) -> String {
+    if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") }
+}
+
+/// The confirmation question, built from the server's delete preview.
+fn delete_question(p: &Value, delete_chats: bool) -> String {
+    let chats = plural(n(p, "chats"), "chat");
+    let fate = if delete_chats { format!("{chats} will be deleted") } else { format!("{chats} will move out of the project and be kept") };
+    let mut lines = vec![
+        format!("Permanently delete project \"{}\"? This cannot be undone.", s(p, "name")),
+        format!("  {fate}"),
+        format!("  {} will be deleted", plural(n(p, "goals"), "goal")),
+        format!("  {} will be unpinned", plural(n(p, "knowledge"), "knowledge item")),
+        format!("  {} will be kept without the project", plural(n(p, "artifacts"), "artifact")),
+    ];
+    if n(p, "members") > 0 {
+        lines.push(format!("  {} will lose access", plural(n(p, "members"), "member")));
+    }
+    lines.push("Delete it?".into());
+    lines.join("\n")
+}
+
 fn print_map(v: &Value) {
     if let Some(p) = v.get("project") {
         println!("{}", project_line(p));
@@ -219,6 +253,7 @@ fn project_ref(c: &mut Projects) -> Option<&mut String> {
         | Projects::Rename { id, .. }
         | Projects::Archive { id, .. }
         | Projects::Restore { id, .. }
+        | Projects::Delete { id, .. }
         | Projects::Chats { id, .. }
         | Projects::NewChat { id, .. }
         | Projects::Members { id }
@@ -339,6 +374,27 @@ pub async fn run(client: &Client, mut command: Projects, json: bool) -> Result<(
                 println!("{}", serde_json::to_string(&v)?);
             } else {
                 println!("{}", project_line(&v));
+            }
+        }
+        Projects::Delete { id, delete_chats, yes } => {
+            let preview = client.get(&format!("/v1/projects/{id}/delete-preview")).await?;
+            if preview.get("archived").and_then(Value::as_bool) == Some(false) {
+                return Err(crate::output::usage(format!(
+                    "Archive the project before deleting it: burrow project archive {id}"
+                )));
+            }
+            if n(&preview, "active_runs") > 0 {
+                bail!("A chat in this project has a reply in progress. Stop it, or wait for it to finish, before deleting the project");
+            }
+            crate::chats::confirm(yes, &delete_question(&preview, delete_chats))?;
+            let mode = if delete_chats { "delete" } else { "move" };
+            let v = client.delete(&q(&format!("/v1/projects/{id}"), &[("chats", mode.into())]), None).await?;
+            if json {
+                println!("{}", serde_json::to_string(&v)?);
+            } else if delete_chats {
+                crate::output::done(&format!("Project deleted. {} deleted.", plural(n(&v, "chats_deleted"), "chat")));
+            } else {
+                crate::output::done(&format!("Project deleted. {} kept outside any project.", plural(n(&v, "chats_moved"), "chat")));
             }
         }
         Projects::Chats {
@@ -470,6 +526,32 @@ mod tests {
         assert!(parse_map_edit(br#"{"expected_revision":9}"#, 1).is_err());
         let v = parse_map_edit(br#"{"upsert_nodes":[]}"#, 7).unwrap();
         assert_eq!(v["expected_revision"], json!(7));
+    }
+
+    #[test]
+    fn delete_question_lists_what_is_lost() {
+        let p = json!({"name":"Site","chats":3,"goals":1,"knowledge":0,"artifacts":2,"members":1});
+        let moved = delete_question(&p, false);
+        assert!(moved.contains("\"Site\"") && moved.contains("cannot be undone"));
+        assert!(moved.contains("3 chats will move out of the project and be kept"));
+        assert!(moved.contains("1 goal will be deleted") && moved.contains("0 knowledge items") && moved.contains("2 artifacts") && moved.contains("1 member will lose access"));
+        assert!(delete_question(&p, true).contains("3 chats will be deleted"));
+        assert!(!delete_question(&json!({"name":"Solo","members":0}), false).contains("lose access"));
+    }
+
+    #[test]
+    fn delete_parses_flags() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct T { #[command(subcommand)] c: Projects }
+        match T::try_parse_from(["t", "delete", "Site", "--delete-chats", "--yes"]).unwrap().c {
+            Projects::Delete { id, delete_chats, yes } => assert!(id == "Site" && delete_chats && yes),
+            _ => panic!("wrong command"),
+        }
+        match T::try_parse_from(["t", "delete", "Site"]).unwrap().c {
+            Projects::Delete { delete_chats, yes, .. } => assert!(!delete_chats && !yes),
+            _ => panic!("wrong command"),
+        }
     }
 
     #[test]

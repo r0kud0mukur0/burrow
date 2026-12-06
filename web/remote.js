@@ -2,13 +2,9 @@
 // "Remote sessions" list (CLI agents on other computers), the bar shown on a
 // remote conversation (presence, approval mode) and approval cards.
 import { request, stream } from './api.js';
-import { h, toast } from './ui.js';
-
-const MODES = [
-  ['ask', 'Ask before edits and commands'],
-  ['edits', 'Edits run, commands ask'],
-  ['yolo', 'Run everything'],
-];
+import { h, toast, readableText } from './ui.js';
+import { applyChatRunEvent, replaceActiveRuns, runStatusRevision } from './chat-run-status.js';
+import { questionCard } from './question-card.js';
 
 export class Remote {
   constructor({ chat, sidebar, onOpen }) {
@@ -20,6 +16,7 @@ export class Remote {
     this.approvalsEl = document.getElementById('approval-area');
     this.sessions = [];
     this.approvals = [];
+    this.questionCards = new Map();
     this.detailRemote = null;
     this.abort = null;
     this.running = false;
@@ -50,6 +47,7 @@ export class Remote {
     if(this.parentEvents)window.removeEventListener('message',this.parentEvents);
     this.parentEvents=null;
     this.epoch++;
+    replaceActiveRuns();
     if (this.abort) this.abort.abort();
     window.clearTimeout(this.refreshTimer);
     for (const timer of this.convTimers.values()) window.clearTimeout(timer);
@@ -88,20 +86,31 @@ export class Remote {
     const d = event.data || {};
     switch (event.event) {
       case 'hello':
+        void this.chat?.approvals?.refresh();
+        replaceActiveRuns(d.active_runs || []);
         this.approvals = Array.isArray(d.approvals) ? d.approvals : [];
         this.refreshSessions();
         for (const run of d.active_runs || []) this.maybeAttach(run.conversation_id);
         this.renderApprovals();
         break;
       case 'resync':
+        void this.chat?.approvals?.refresh();
+        this.refreshRunStatus();
         this.refreshSessions();
         request('/v1/approvals').then((r) => { this.approvals = r.data || []; this.renderApprovals(); }).catch(() => {});
         break;
+      case 'tool_policy.updated':
+        if (!d.conversation_id || d.conversation_id === this.chat?.conversationId) void this.chat?.approvals?.refresh();
+        break;
       case 'run.started':
+        applyChatRunEvent(event);
         this.refreshSoon();
         this.maybeAttach(d.conversation_id);
         break;
       case 'run.ended':
+        applyChatRunEvent(event);
+        this.refreshSoon();
+        break;
       case 'agent.presence':
       case 'agent.updated':
         this.refreshSoon();
@@ -122,6 +131,15 @@ export class Remote {
       default:
         break;
     }
+  }
+
+  async refreshRunStatus() {
+    const epoch = this.epoch, revision = runStatusRevision();
+    try {
+      const result = await request('/v1/runs');
+      // A late snapshot must not overwrite a newer event or another account.
+      if (this.running && epoch === this.epoch && revision === runStatusRevision()) replaceActiveRuns(result.data || []);
+    } catch { /* Keep the last observed status until the channel reconnects. */ }
   }
 
   // A run started somewhere else on the conversation that is open here: follow it.
@@ -224,61 +242,46 @@ export class Remote {
     const el = this.barEl;
     if (!el) return;
     const s = this.currentSession();
-    el.replaceChildren();
     el.hidden = !s;
-    if (!s) return;
-    const select = h('select', { class: 'mode-select', 'aria-label': 'Approval mode', title: 'Approval mode' });
-    for (const [value, label] of MODES) {
-      const o = h('option', { value, text: label });
-      if (value === s.mode) o.selected = true;
-      select.append(o);
+    if (!s) { el.replaceChildren(); this.bar = null; return; }
+    // Every presence/run/approval event re-renders this bar. Build it once and
+    // update it in place so an open or focused approval-mode menu is not closed.
+    if (!this.bar || !el.contains(this.bar.select)) {
+      const bar = this.bar = {};
+      bar.presence = h('span', { class: 'presence' });
+      bar.host = h('strong');
+      bar.cwd = h('span', { class: 'remote-cwd' });
+      bar.state = h('span', { class: 'remote-state' });
+      bar.select = h('a', { class: 'link-btn', href: '#/settings/approvals', text: 'Tool approvals' });
+      el.replaceChildren(bar.presence, h('span', { class: 'remote-bar-text' }, bar.host, bar.cwd, bar.state), bar.select);
     }
-    select.addEventListener('change', async () => {
-      try {
-        await request(`/v1/agent/sessions/${s.id}`, { method: 'PATCH', body: { mode: select.value } });
-        this.refreshSoon();
-      } catch (error) {
-        toast(error.message || "Can't reach the server");
-      }
-    });
-    const rules = Array.isArray(s.allow_rules) ? s.allow_rules.length : 0;
-    const clear = rules
-      ? h('button', { type: 'button', class: 'link-btn', text: `Forget ${rules} “always”`, title: 'Ask again for everything allowed with “always”' })
-      : null;
-    clear?.addEventListener('click', async () => {
-      try {
-        await request(`/v1/agent/sessions/${s.id}`, { method: 'PATCH', body: { clear_rules: true } });
-        this.refreshSoon();
-      } catch (error) {
-        toast(error.message || "Can't reach the server");
-      }
-    });
-    el.append(...[
-      h('span', { class: `presence ${s.online ? 'on' : 'off'}` }),
-      h('span', { class: 'remote-bar-text' },
-        h('strong', { text: `Remote: ${s.host}` }),
-        h('span', { class: 'remote-cwd', text: s.cwd }),
-        h('span', { class: 'remote-state', text: s.online ? 'online' : `offline · last seen ${ago(s.last_seen_at)} — run burrow agent -c there` }),
-      ),
-      clear,
-      select,
-    ].filter(Boolean));
+    const bar = this.bar;
+    bar.sessionId = s.id;
+    bar.presence.className = `presence ${s.online ? 'on' : 'off'}`;
+    bar.host.textContent = `Remote: ${s.host}`;
+    bar.cwd.textContent = s.cwd;
+    bar.state.textContent = s.online ? 'online' : `offline · last seen ${ago(s.last_seen_at)} — run burrow agent -c there`;
   }
 
   renderApprovals() {
     const el = this.approvalsEl;
     if (!el) return;
-    el.replaceChildren();
+    const nodes = [];
+    for (const id of this.questionCards.keys()) {
+      if (!this.approvals.some(a => a.approval_id === id)) this.questionCards.delete(id);
+    }
     const here = this.approvals.filter((a) => a.conversation_id === this.chat.conversationId);
     const elsewhere = this.approvals.filter((a) => a.conversation_id !== this.chat.conversationId);
-    for (const a of here) el.append(this.card(a));
+    for (const a of here) nodes.push(this.card(a));
     if (elsewhere.length) {
       const first = elsewhere[0];
       const s = this.sessions.find((x) => x.conversation_id === first.conversation_id);
-      const go = h('button', { type: 'button', class: 'approval-elsewhere', text: `${elsewhere.length} approval${elsewhere.length > 1 ? 's' : ''} waiting${s ? ` in ${s.title || s.host}` : ''} — open` });
+      const go = h('button', { type: 'button', class: 'approval-elsewhere', text: `${elsewhere.length} request${elsewhere.length > 1 ? 's' : ''} waiting for you${s ? ` in ${s.title || s.host}` : ''} — open` });
       go.addEventListener('click', () => this.onOpen?.(first.conversation_id));
-      el.append(go);
+      nodes.push(go);
     }
+    for (const child of [...el.children]) if (!nodes.includes(child)) child.remove();
+    nodes.forEach((node, index) => { if (el.children[index] !== node) el.insertBefore(node, el.children[index] || null); });
     el.hidden = el.childElementCount === 0;
     // The composer floats over the messages: keep the last message above the cards.
     const messages = this.chat.messagesEl;
@@ -286,12 +289,27 @@ export class Remote {
   }
 
   card(a) {
+    if (a.tool === 'ask_user') {
+      if (!this.questionCards.has(a.approval_id)) {
+        const epoch = this.epoch;
+        this.questionCards.set(a.approval_id, questionCard(a, async body => {
+          if (epoch !== this.epoch) throw new Error('This account changed. Reopen the question.');
+          try { await request(`/v1/runs/${a.run_id}/approvals/${a.approval_id}`, { method: 'POST', body }); }
+          catch (error) { if (error.status !== 409) throw error; toast('This question is no longer waiting.', 'info'); }
+          if (epoch !== this.epoch) return;
+          this.approvals = this.approvals.filter(x => x.approval_id !== a.approval_id);
+          this.renderApprovals(); this.renderSessions();
+        }));
+      }
+      return this.questionCards.get(a.approval_id);
+    }
     const args = a.arguments || {};
     let detail = '';
     if (a.tool === 'run_shell') detail = args.command || '';
     else if (a.tool === 'edit_file') detail = `${args.path || ''}\n${diff(args.old_string, args.new_string)}`;
     else if (a.tool === 'write_file') detail = `${args.path || ''}\n${clipLines(args.content || '', 40)}`;
-    else detail = JSON.stringify(args, null, 2);
+    // Other tools: one readable "Name: value" line per argument instead of raw JSON.
+    else detail = Object.entries(args).map(([key, value]) => readableText({ [key]: value })).filter(Boolean).join('\n');
     const buttons = h('div', { class: 'approval-actions' });
     const card = h('div', { class: 'approval-card', role: 'group', 'aria-label': 'Approval needed' },
       h('div', { class: 'approval-head' },

@@ -3,13 +3,14 @@ mod activity;
 mod advisor;
 mod auth;
 mod autonomy;
-mod chat;
-mod sandbox;
+pub(crate) mod chat;
+mod feedback;
+pub(crate) mod sandbox;
 mod remote;
 mod ship;
 mod projects;
 mod chat_workspace;
-mod learning;
+pub(crate) mod learning;
 mod lifeos;
 mod files;
 mod oauth;
@@ -18,6 +19,9 @@ mod workspace;
 mod meetings;
 mod meeting_proposals;
 mod mcp;
+mod imports;
+mod models;
+mod whatsapp;
 
 use axum::{
     Extension, Json, Router,
@@ -61,8 +65,15 @@ fn routes(state: &AppState) -> Router<AppState> {
     let upload_limit = state.rag.as_ref().map(|r| r.cfg.max_upload_bytes).unwrap_or(0) + 1024 * 1024;
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/github/accounts", get(crate::github::list).post(crate::github::create))
+        .route("/v1/github/accounts/{id}", get(crate::github::status).delete(crate::github::remove))
+        .route("/v1/github/accounts/{id}/login", post(crate::github::login).delete(crate::github::cancel))
+        .route("/v1/github/accounts/{id}/repos", get(crate::github::repos))
+        .route("/v1/projects/{id}/github", put(crate::github::assign))
+        .route("/v1/projects/{id}/github/clone", post(crate::github::clone_repo))
         .route("/v1/info", get(info))
         .route("/v1/provider-bridge/completions", post(crate::provider_bridge::complete))
+        .route("/v1/provider-bridge/tools", post(crate::tool_bridge::mcp))
         .route("/v1/conversations/{id}/workspace/files", get(chat_workspace::files))
         .route("/v1/conversations/{id}/workspace/browser", post(chat_workspace::browser))
         .route("/v1/conversations/{id}/workspace/terminals", get(chat_workspace::terminal_list).post(chat_workspace::terminal_open))
@@ -85,10 +96,16 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/admin/audit", get(auth::admin_list_audit))
         .route("/v1/admin/invites", get(auth::admin_list_invites).post(auth::admin_create_invite))
         // chat
-        .route("/v1/models", get(chat::models))
+        .route("/v1/models", get(models::models))
+        .route("/v1/api-connections", get(crate::cloud_api::http_list).post(crate::cloud_api::http_create))
+        .route("/v1/api-connections/{id}", patch(crate::cloud_api::http_patch).delete(crate::cloud_api::http_delete))
+        .route("/v1/api-connections/{id}/models", post(crate::cloud_api::http_discover))
+        .route("/v1/roles", get(crate::roles::http_list).post(crate::roles::http_create))
+        .route("/v1/roles/{id}", patch(crate::roles::http_patch).delete(crate::roles::http_delete))
         .route("/v1/conversations", get(chat::list_conversations).post(chat::create_conversation))
         .route("/v1/projects", get(projects::list).post(projects::create))
-        .route("/v1/projects/{id}", get(projects::get).patch(projects::patch))
+        .route("/v1/projects/{id}", get(projects::get).patch(projects::patch).delete(projects::delete))
+        .route("/v1/projects/{id}/delete-preview", get(projects::delete_preview))
         .route("/v1/projects/{id}/conversations", get(projects::conversations))
         .route("/v1/projects/{id}/map", get(projects::map).patch(projects::edit_map))
         .route("/v1/projects/{id}/impact", get(projects::impact))
@@ -96,6 +113,9 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/projects/{id}/members/{member}", delete(crate::project_sharing::revoke))
         // chat- and project-level context: pinned knowledge and custom instructions
         .route("/v1/me/instructions", get(crate::context::get_instructions).put(crate::context::put_instructions))
+        .route("/v1/me/tool-approvals", get(crate::tool_policy::get).put(crate::tool_policy::put))
+        .route("/v1/conversations/{id}/tool-approvals", get(crate::tool_policy::conversation_get).put(crate::tool_policy::conversation_put))
+        .route("/v1/admin/settings/tool-approvals", get(crate::tool_policy::admin_get).put(crate::tool_policy::admin_put))
         .route("/v1/conversations/{id}/knowledge", get(crate::context::chat_knowledge).post(crate::context::add_chat_knowledge))
         .route("/v1/conversations/{id}/knowledge/{pin}", delete(crate::context::remove_chat_knowledge))
         .route("/v1/projects/{id}/knowledge", get(crate::context::project_knowledge).post(crate::context::add_project_knowledge))
@@ -105,7 +125,9 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/projects/{id}/integrations", get(crate::project_scan::integrations))
         // Claude Code / Codex sign-in inside the account's workspace runtime
         .route("/v1/providers", get(crate::provider_auth::list))
-        .route("/v1/providers/{provider}", get(crate::provider_auth::get))
+        .route("/v1/providers/{provider}", get(crate::provider_auth::get).delete(crate::provider_auth::remove_account))
+        .route("/v1/providers/{provider}/accounts", post(crate::provider_auth::add_account))
+        .route("/v1/providers/{provider}/install", post(crate::provider_auth::install))
         .route("/v1/providers/{provider}/login", post(crate::provider_auth::login).delete(crate::provider_auth::cancel))
         .route("/v1/providers/{provider}/login/input", post(crate::provider_auth::input))
         .route("/v1/providers/{provider}/logout", post(crate::provider_auth::logout))
@@ -114,6 +136,8 @@ fn routes(state: &AppState) -> Router<AppState> {
             get(chat::get_conversation).patch(chat::patch_conversation).delete(chat::delete_conversation),
         )
         .route("/v1/conversations/{id}/messages", post(chat::send_message))
+        .route("/v1/conversations/{id}/queue/resume", post(chat::queue::resume))
+        .route("/v1/conversations/{id}/queue/{queued}", delete(chat::queue::remove))
         .route("/v1/messages/{id}/regenerate", post(chat::regenerate))
         .route("/v1/messages/{id}/edit", post(chat::edit))
         // advisor: opt-in, bounded, attributed second opinions
@@ -142,6 +166,10 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/sandbox/egress/rules/{id}", delete(sandbox::delete_rule))
         .route("/v1/sandbox/egress/log", get(sandbox::egress_log))
         .route("/v1/me/secrets", get(sandbox::list_secrets))
+        .route("/v1/me/credentials", get(crate::credentials::list).post(crate::credentials::create))
+        .route("/v1/me/credentials/{id}", delete(crate::credentials::remove))
+        .route("/v1/projects/{id}/credentials", get(crate::credentials::project_list))
+        .route("/v1/projects/{id}/credentials/{credential}", put(crate::credentials::grant))
         .route("/v1/me/secrets/{name}", axum::routing::put(sandbox::put_secret).delete(sandbox::delete_secret))
         .route("/v1/integration-scopes", get(crate::integration_scopes::list))
         .route("/v1/integration-scopes/{kind}/{id}", get(crate::integration_scopes::get).put(crate::integration_scopes::put))
@@ -177,6 +205,18 @@ fn routes(state: &AppState) -> Router<AppState> {
         // files and knowledge bases
         .route("/v1/files", get(files::list).post(files::upload).layer(axum::extract::DefaultBodyLimit::max(upload_limit)))
         .route("/v1/files/{id}", get(files::get).delete(files::delete))
+        // Share to Burrow
+        .route("/v1/imports", get(imports::list).post(imports::create))
+        .route("/v1/imports/media", post(imports::upload_media).layer(axum::extract::DefaultBodyLimit::max(crate::imports::media::MAX_VIDEO_BYTES + 1024)))
+        .route("/v1/imports/{id}", get(imports::get).delete(imports::delete))
+        .route("/v1/imports/{id}/input", post(imports::input))
+        .route("/v1/imports/{id}/retry", post(imports::retry))
+        .route("/v1/imports/{id}/candidates/{cid}/stage", post(imports::stage_candidate))
+        .route("/v1/imports/{id}/candidates/{cid}/accept", post(imports::accept_candidate))
+        .route("/v1/imports/{id}/candidates/{cid}/dismiss", post(imports::dismiss_candidate))
+        .route("/v1/imports/{id}/candidates/{cid}/restore", post(imports::restore_candidate))
+        .route("/v1/imports/{id}/candidates/{cid}/later", post(imports::later_candidate))
+        .route("/v1/imports/{id}/candidates/{cid}/use", post(imports::use_candidate))
         .route("/v1/files/{id}/content", get(files::content))
         .route("/v1/files/{id}/text", get(files::text))
         .route("/v1/knowledge", get(files::kb_list).post(files::kb_create))
@@ -198,7 +238,29 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/auth/apple", post(oauth::apple_sign_in))
         .route("/v1/me/google", delete(oauth::unlink_google))
         .route("/v1/admin/settings/auth", get(oauth::get_auth_settings).put(oauth::put_auth_settings))
+        .route("/v1/admin/settings/models", get(models::admin_get_models).put(models::admin_put_models))
+        .route("/v1/admin/settings/cloud-apis", get(crate::cloud_api::get_admin).put(crate::cloud_api::put_admin))
         .route("/v1/admin/stats", get(admin::stats))
+        // WhatsApp channel (linked device)
+        .route("/v1/whatsapp", get(whatsapp::status))
+        .route("/v1/whatsapp/link", post(whatsapp::link))
+        .route("/v1/whatsapp/phone", get(whatsapp::phone_status).post(whatsapp::phone_setup).delete(whatsapp::phone_remove))
+        .route("/v1/whatsapp/phone/stop", post(whatsapp::phone_stop))
+        .route("/v1/whatsapp/phone/screen", get(whatsapp::phone_screen))
+        .route("/v1/whatsapp/phone/input", post(whatsapp::phone_input))
+        .route("/v1/whatsapp/unlink", post(whatsapp::unlink))
+        .route("/v1/whatsapp/settings", patch(whatsapp::settings))
+        .route("/v1/whatsapp/test", post(whatsapp::test))
+        .route("/v1/whatsapp/owners", post(whatsapp::add_owner))
+        .route("/v1/whatsapp/owners/{id}", delete(whatsapp::remove_owner))
+        .route("/v1/whatsapp/owners/{id}/verify", post(whatsapp::verify_owner))
+        .route("/v1/whatsapp/owners/{id}/resend", post(whatsapp::resend_code))
+        // in-app feedback
+        .route("/v1/feedback", post(feedback::create))
+        .route("/v1/feedback/mine", get(feedback::mine))
+        .route("/v1/admin/feedback", get(feedback::admin_list))
+        .route("/v1/admin/feedback/{id}", get(feedback::admin_get).patch(feedback::admin_patch))
+        .route("/v1/admin/feedback/{id}/images/{file_id}", get(feedback::admin_image))
         // unified activity view and monthly recap (read-only)
         .route("/v1/activity", get(activity::list))
         .route("/v1/activity/recap", get(activity::recap))
@@ -314,6 +376,12 @@ fn learning_routes() -> Router<AppState> {
         .route("/v1/skills", get(l::list_skills).post(l::create_skill))
         .route("/v1/skills/catalog", get(l::skill_catalog).post(l::install_catalog_skill))
         .route("/v1/skills/ledger", get(l::ledger))
+        .route("/v1/skills/groups", get(l::list_skill_groups))
+        .route("/v1/skills/groups/auto", post(l::auto_group_skills))
+        .route("/v1/skills/groups/suggestions", get(l::list_group_suggestions))
+        .route("/v1/skills/groups/suggestions/{id}/{action}", post(l::decide_group_suggestion))
+        .route("/v1/skills/groups/{key}", axum::routing::put(l::put_skill_group))
+        .route("/v1/skills/{name}/group", axum::routing::put(l::assign_skill_group))
         .route("/v1/skills/ledger/{id}", get(l::ledger_entry))
         .route("/v1/skills/ledger/{id}/rollback", post(l::rollback))
         .route("/v1/skills/{name}", get(l::get_skill).patch(l::patch_skill).delete(l::delete_skill))

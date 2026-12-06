@@ -25,6 +25,11 @@ pub struct Hub {
 }
 
 impl Hub {
+    /// Settings without user data, such as administrator policy changes.
+    pub fn publish_all(&self, kind: &'static str, data: Value) {
+        self.users.lock().unwrap().retain(|_, tx| tx.send(UserEvent { kind, data: data.clone() }).is_ok());
+    }
+
     /// Send an event to every open `/v1/events` stream of `owner`.
     pub fn publish(&self, owner: Uuid, kind: &'static str, data: Value) {
         let mut users = self.users.lock().unwrap();

@@ -3,12 +3,14 @@
 
 import { h, formatDate } from './ui.js';
 import { renderMarkdown } from './markdown.js';
+import { handleCodeCopy } from './copy-feedback.js';
 
 const token = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
 const titleEl = document.getElementById('share-title');
 const metaEl = document.getElementById('share-meta');
 const statusEl = document.getElementById('share-status');
 const listEl = document.getElementById('share-messages');
+listEl.addEventListener('click', handleCodeCopy);
 
 function showStatus(message) {
   statusEl.textContent = message;

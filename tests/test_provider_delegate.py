@@ -36,6 +36,69 @@ class DelegateTests(unittest.TestCase):
         self.assertEqual(bridge.parse_result('codex','\n'.join(map(json.dumps,events))),'answer')
         with self.assertRaises(RuntimeError):bridge.parse_result('codex',json.dumps({'type':'turn.failed','error':'quota'}))
 
+    def test_chat_mode_has_no_tools_and_takes_a_long_transcript(self):
+        claude=bridge.command('claude','chat');codex=bridge.command('codex','chat')
+        self.assertEqual(claude[claude.index('--tools')+1],'');self.assertEqual(claude[claude.index('--max-turns')+1],'1')
+        self.assertIn('shell_tool',codex);self.assertIn('read-only',codex)
+        long='x'*100000
+        with patch.object(bridge,'execute',return_value=(0,json.dumps({'subtype':'success','result':'hi'}),'')) as run:
+            self.assertEqual(bridge.chat('claude',long),'hi')
+            self.assertTrue(run.call_args[0][1].startswith('You are the assistant in a Burrow chat'))
+        with self.assertRaises(ValueError):bridge.chat('deepseek','hello')
+        with self.assertRaises(ValueError):bridge.chat('codex','x'*(bridge.MAX_CHAT+1))
+        with patch.object(bridge,'execute',return_value=(1,'','boom')):
+            with self.assertRaisesRegex(RuntimeError,'signed in'):bridge.chat('codex','hello')
+
+    def test_kimi_prompt_goes_in_one_argument_and_text_comes_back(self):
+        argv=bridge.command('kimi','chat','kimi-for-coding')
+        self.assertTrue(argv[0].endswith('/kimi'));self.assertIn('text',argv);self.assertEqual(argv[argv.index('-m')+1],'kimi-for-coding')
+        with patch.object(bridge,'execute',return_value=(0,'Hello from Kimi'+chr(10),'thinking...')) as run:
+            self.assertEqual(bridge.chat('kimi','x'*200000),'Hello from Kimi')
+            sent=run.call_args[0][0]
+            self.assertEqual(sent[-2],'-p');self.assertLessEqual(len(sent[-1].encode()),bridge.KIMI_ARG_BYTES)
+            self.assertTrue(sent[-1].endswith('x'),'a chat keeps its latest turns');self.assertEqual(run.call_args[0][1],'')
+        with patch.object(bridge,'execute',return_value=(0,'   ','')):
+            with self.assertRaisesRegex(RuntimeError,'no answer'):bridge.chat('kimi','hi')
+        with self.assertRaises(ValueError):bridge.with_effort(bridge.command('kimi'),'kimi','high')
+
+    def test_named_accounts_use_their_own_folder(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ,{},clear=False), patch.object(bridge.Path,'home',return_value=Path(home)):
+            bridge.use_account('codex','work')
+            self.assertEqual(os.environ['CODEX_HOME'],str(Path(home)/'.local/state/harness/accounts/codex/work'))
+            self.assertTrue(Path(os.environ['CODEX_HOME']).is_dir())
+            bridge.use_account('claude','main');self.assertNotIn('CLAUDE_CONFIG_DIR',os.environ)
+            for bad in ('../x','Work','a b','x'*21):
+                with self.assertRaises(ValueError):bridge.use_account('claude',bad)
+            with self.assertRaises(ValueError):bridge.use_account('deepseek','work')
+
+    def test_chat_effort_and_burrow_tools_only(self):
+        c=bridge.chat_command('claude','claude-opus-5-5',None,'max')
+        self.assertEqual(c[1:3],['--effort','max'])
+        x=bridge.chat_command('codex',None,None,'high')
+        self.assertIn('model_reasoning_effort="high"',x);self.assertEqual(x[-1],'-')
+        with self.assertRaises(ValueError):bridge.chat_command('codex',None,None,'max')
+        proxy=['python3','/x/delegate.py','toolproxy','/tmp/b.json']
+        c=bridge.chat_command('claude',None,proxy)
+        cfg=json.loads(c[c.index('--mcp-config')+1])
+        self.assertEqual(cfg['mcpServers']['burrow']['args'],proxy[1:])
+        self.assertEqual(c[c.index('--allowedTools')+1],'mcp__burrow');self.assertEqual(c[c.index('--tools')+1],'')
+        self.assertNotIn('--safe-mode',c);self.assertIn('--strict-mcp-config',c);self.assertEqual(c[c.index('--setting-sources')+1],'local')
+        self.assertIn('--safe-mode',bridge.chat_command('claude',None,None))
+        x=bridge.chat_command('codex',None,proxy,'low')
+        self.assertIn('mcp_servers.burrow.args='+json.dumps(proxy[1:]),x);self.assertIn('mcp_servers.burrow.default_tools_approval_mode="approve"',x);self.assertIn('shell_tool',x);self.assertEqual(x[-1],'-')
+
+    def test_tool_bridge_secret_is_private_and_leaves_the_environment(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch.dict(os.environ,{'HARNESS_TOOL_BRIDGE_URL':'http://harness-provider.internal/v1/provider-bridge/tools','HARNESS_TOOL_BRIDGE_TOKEN':'htb_abc','http_proxy':'http://10.88.0.1:3128'}):
+                proxy=bridge.tool_bridge(d)
+                self.assertNotIn('HARNESS_TOOL_BRIDGE_TOKEN',os.environ)
+            secret=Path(proxy[-1]);self.assertEqual(secret.stat().st_mode & 0o777,0o600)
+            self.assertEqual(json.loads(secret.read_text())['token'],'htb_abc')
+            self.assertEqual(json.loads(secret.read_text())['proxy'],'http://10.88.0.1:3128')
+            self.assertNotIn('htb_abc',' '.join(proxy))
+            with patch.dict(os.environ,{'HARNESS_TOOL_BRIDGE_URL':'u','HARNESS_TOOL_BRIDGE_TOKEN':'nope'}):
+                self.assertIsNone(bridge.tool_bridge(d))
+
     def test_worker_permissions_and_no_shell_interpolation(self):
         claude=bridge.command('claude');codex=bridge.command('codex')
         self.assertIn('--safe-mode',claude)

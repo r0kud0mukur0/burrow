@@ -1,0 +1,11 @@
+workspace = "/workspace"
+agent_user = "agent"
+state_dir = "/sandbox/home/.local/state/sandboxd"
+[env]
+HOME = "/home/agent"
+PATH = "/home/agent/.local/bin:/home/agent/.cargo/bin:/usr/local/cargo/bin:/usr/lib/postgresql/18/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CARGO_HOME = "/home/agent/.cargo"
+RUSTUP_HOME = "/home/agent/.rustup"
+BOARDSEMBLE_TEST_PG = "127.0.0.1:55432"
+HARNESS_BROWSER_EXECUTABLE = "/usr/bin/chromium"
+HARNESS_BROWSER_NO_ZYGOTE = "1"

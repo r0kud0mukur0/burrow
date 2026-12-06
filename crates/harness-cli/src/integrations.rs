@@ -102,6 +102,16 @@ pub enum ConnectorCmd {
 
 #[derive(Subcommand)]
 pub enum ApprovalCmd {
+    /// Show your effective mode, or set Manual/Auto for all your devices (admin policy applies).
+    Mode { #[arg(value_parser=["manual","auto"])] mode: Option<String> },
+    /// Show or update administrator policy and available read-only command presets.
+    Policy {
+        #[arg(long, value_parser=["user_choice","manual","auto"])] enforcement: Option<String>,
+        /// Replace the allowed list with exact presets (repeat for multiple commands).
+        #[arg(long)] command: Vec<String>,
+        /// Remove all automatically allowed commands.
+        #[arg(long, conflicts_with="command")] clear_commands: bool,
+    },
     /// List tool actions waiting for your approval.
     #[command(alias = "ls")]
     List,
@@ -134,6 +144,41 @@ pub enum SecretCmd {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum CredentialCmd {
+    /// List reusable credential metadata, optionally with one project's grants.
+    List { #[arg(long)] project: Option<uuid::Uuid> },
+    /// Save a reusable credential. No destination is needed.
+    Add {
+        name: String,
+        #[arg(long, value_parser=["ssh","ssh_password","website","api"])] kind: String,
+        #[arg(long, default_value="")] username: String,
+        /// Read the secret from stdin (required for multiline SSH keys).
+        #[arg(long)] value_stdin: bool,
+    },
+    /// Delete a credential and all its project grants.
+    Delete { id: uuid::Uuid, #[arg(long)] yes: bool },
+    /// Allow this project to use the saved credential.
+    Grant { id: uuid::Uuid, project: uuid::Uuid },
+    /// Revoke this project's access.
+    Revoke { id: uuid::Uuid, project: uuid::Uuid },
+}
+pub async fn credential(c:&Client,cmd:CredentialCmd)->anyhow::Result<()> {
+    let result=match cmd {
+        CredentialCmd::List{project}=>c.get(&project.map(|p|format!("/v1/projects/{p}/credentials")).unwrap_or_else(||"/v1/me/credentials".into())).await?,
+        CredentialCmd::Add{name,kind,username,value_stdin}=>{
+            let value=if value_stdin {let mut v=String::new();std::io::stdin().take(16385).read_to_string(&mut v)?;v.trim_end_matches(['\r','\n']).to_string()}
+                else if std::io::stdin().is_terminal() && kind!="ssh" {rpassword::prompt_password("Secret value (hidden): ")?}
+                else {return Err(output::usage("Use --value-stdin for a pipe or multiline SSH private key."));};
+            c.call(Method::POST,"/v1/me/credentials",Some(&json!({"name":name,"kind":kind,"value":value,"config":{"username":username}}))).await?
+        },
+        CredentialCmd::Delete{id,yes}=>{chats::confirm(yes,"Delete this credential and revoke all project access?")?;c.delete(&format!("/v1/me/credentials/{id}"),None).await?;json!({"deleted":id})},
+        CredentialCmd::Grant{id,project}=>{c.call(Method::PUT,&format!("/v1/projects/{project}/credentials/{id}"),Some(&json!({"allowed":true}))).await?;json!({"credential_id":id,"project_id":project,"allowed":true})},
+        CredentialCmd::Revoke{id,project}=>{c.call(Method::PUT,&format!("/v1/projects/{project}/credentials/{id}"),Some(&json!({"allowed":false}))).await?;json!({"credential_id":id,"project_id":project,"allowed":false})},
+    };
+    output::print_json(&result);Ok(())
 }
 
 #[derive(Subcommand)]
@@ -225,9 +270,12 @@ pub async fn connector(c: &Client, cmd: ConnectorCmd) -> anyhow::Result<()> {
                 body["url"] = entry["url"].clone();
                 if let Some(header) = entry["auth"].as_str().and_then(|a| a.strip_prefix("key:")) {
                     let secret = secret.ok_or_else(|| {
-                        output::usage(format!("{} needs an API key: save it with `burrow secret set NAME --host HOST`, then pass --secret NAME", s(&entry["name"])))
+                        let host = s(&entry["url"]).split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").to_string();
+                        let help = entry["key_help"].as_str().map(|h| format!(" {h}")).unwrap_or_default();
+                        output::usage(format!("{} needs an API key.{help} Save it with `burrow secret set NAME --host {host}`, then pass --secret NAME", s(&entry["name"])))
                     })?;
-                    hdrs.insert(header.to_string(), json!(format!("{{{{secret:{secret}}}}}")));
+                    let prefix = entry["key_prefix"].as_str().unwrap_or("");
+                    hdrs.insert(header.to_string(), json!(format!("{prefix}{{{{secret:{secret}}}}}")));
                 }
             } else {
                 body["name"] = json!(name.ok_or_else(|| output::usage("give --name (or --from-catalog ID)"))?);
@@ -298,10 +346,10 @@ pub async fn connector(c: &Client, cmd: ConnectorCmd) -> anyhow::Result<()> {
                         a if a.starts_with("key:") => "API key".to_string(),
                         a => a.to_string(),
                     };
-                    vec![s(&e["id"]), s(&e["name"]), auth, output::truncate(&s(&e["description"]), 60)]
+                    vec![s(&e["id"]), s(&e["name"]), s(&e["category"]), auth, output::truncate(&s(&e["description"]), 60)]
                 })
                 .collect();
-            output::table(&["ID", "NAME", "ACCOUNT", "DESCRIPTION"], table);
+            output::table(&["ID", "NAME", "CATEGORY", "ACCOUNT", "DESCRIPTION"], table);
             Ok(())
         }
         ConnectorCmd::Signin { connector } => {
@@ -346,9 +394,56 @@ pub async fn connector(c: &Client, cmd: ConnectorCmd) -> anyhow::Result<()> {
 const APPROVAL: resolve::Source<'static> =
     resolve::Source { what: "approval", path: "/v1/approvals", list_keys: &["data"], id_key: "approval_id", name_keys: &["summary"] };
 
+#[cfg(test)]
+mod tool_policy_tests {
+    use super::*;
+    #[tokio::test]
+    async fn tool_policy_cli_preserves_unedited_rules_and_propagates_forced_mode_error() {
+        use axum::{Json, Router, extract::Request, response::IntoResponse};
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(vec![])); let captured = calls.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            let captured = captured.clone(); async move {
+                let path = req.uri().path().to_owned(); let method = req.method().clone();
+                let bytes = axum::body::to_bytes(req.into_body(), 8192).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                captured.lock().unwrap().push((path.clone(),method.clone(),body));
+                if path == "/v1/me/tool-approvals" && method == Method::PUT {
+                    return (axum::http::StatusCode::FORBIDDEN,Json(json!({"error":{"message":"Administrator controls approval mode"}}))).into_response();
+                }
+                Json(json!({"enforcement":"manual","safe_commands":["pwd"],"presets":[]})).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Client::fixture(format!("http://{}",listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener,app).await.unwrap() });
+        approval(&client,ApprovalCmd::Policy { enforcement:Some("auto".into()),command:vec![],clear_commands:false }).await.unwrap();
+        assert_eq!(calls.lock().unwrap().last().unwrap().2,json!({"enforcement":"auto","safe_commands":["pwd"]}));
+        approval(&client,ApprovalCmd::Policy { enforcement:None,command:vec![],clear_commands:true }).await.unwrap();
+        assert_eq!(calls.lock().unwrap().last().unwrap().2,json!({"enforcement":"manual","safe_commands":[]}));
+        assert!(approval(&client,ApprovalCmd::Mode {mode:Some("auto".into())}).await.unwrap_err().to_string().contains("Administrator controls"));
+        server.abort();
+    }
+}
+
 pub async fn approval(c: &Client, cmd: ApprovalCmd) -> anyhow::Result<()> {
     use mcp::{Approval, Command as M, Decision};
     match cmd {
+        ApprovalCmd::Mode { mode } => {
+            let path = "/v1/me/tool-approvals";
+            let value = match mode { Some(mode) => c.call(Method::PUT,path,Some(&json!({"mode":mode}))).await?, None => c.get(path).await? };
+            emit(&value); Ok(())
+        }
+        ApprovalCmd::Policy { enforcement, command, clear_commands } => {
+            let path = "/v1/admin/settings/tool-approvals";
+            let mut value = c.get(path).await?;
+            if enforcement.is_some() || !command.is_empty() || clear_commands {
+                let mode = enforcement.unwrap_or_else(|| s(&value["enforcement"]));
+                let commands = if clear_commands || !command.is_empty() { json!(command) } else { value["safe_commands"].clone() };
+                value = c.call(Method::PUT,path,Some(&json!({"enforcement":mode,"safe_commands":commands}))).await?;
+            }
+            emit(&value); Ok(())
+        }
         ApprovalCmd::List => mcp_run(c, M::Approval(Approval::List)).await,
         ApprovalCmd::Approve { approval } => {
             let id = resolve::uuid(c, &APPROVAL, &approval).await?;

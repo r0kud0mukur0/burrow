@@ -8,10 +8,12 @@ use uuid::Uuid;
 use crate::{agent, db::{self, Tx}, error::{ApiError, ApiResult}};
 
 pub mod execution;
+pub mod delete;
+pub mod documents;
 #[cfg(test)] mod tests;
 pub const MAX_NODES: usize = 500;
 pub const MAX_EDGES: usize = 2000;
-const COLS: &str = "id,name,kind,workspace_root,agent_session_id,agent_host,archived,revision,map_freshness,instructions,created_at,updated_at";
+const COLS: &str = "id,name,kind,workspace_root,agent_session_id,agent_host,archived,revision,map_freshness,instructions,created_at,updated_at,document_set,github_account_id,github_repository";
 
 #[derive(Clone, Debug, Serialize, FromRow)]
 pub struct Project {
@@ -21,6 +23,10 @@ pub struct Project {
     /// Custom instructions added to every chat in this project.
     pub instructions: String,
     pub created_at: DateTime<Utc>, pub updated_at: DateTime<Utc>,
+    /// The documents Burrow keeps current here (see `documents`).
+    pub document_set: Value,
+    pub github_account_id: Option<Uuid>,
+    pub github_repository: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, FromRow)]
 pub struct Node {
@@ -47,7 +53,7 @@ impl Evidence {
 pub struct Create { pub name: String, pub kind: String, pub agent_session_id: Option<Uuid> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Patch { pub expected_revision: i64, pub name: Option<String>, pub archived: Option<bool>, #[serde(default)] pub instructions: Option<String> }
+pub struct Patch { pub expected_revision: i64, pub name: Option<String>, pub archived: Option<bool>, #[serde(default)] pub instructions: Option<String>, #[serde(default)] pub document_set: Option<documents::DocumentSet> }
 fn declared() -> String { "declared".into() }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,8 +118,10 @@ pub async fn create(tx: &mut Tx, owner: Uuid, input: Create) -> ApiResult<Projec
         }
         _ => return Err(bad("kind must be sandbox or agent; sandbox projects cannot specify an agent session")),
     };
-    let p: Project = sqlx::query_as(&format!("INSERT INTO projects(id,owner_id,name,kind,workspace_root,agent_session_id,agent_host) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING {COLS}"))
-        .bind(id).bind(owner).bind(label).bind(input.kind).bind(root).bind(input.agent_session_id).bind(host).fetch_one(&mut **tx).await?;
+    // New projects take the account's choice of document set.
+    let docs: Option<String> = sqlx::query_scalar("SELECT new_project_documents FROM user_instructions WHERE owner_id=$1").bind(owner).fetch_optional(&mut **tx).await?;
+    let p: Project = sqlx::query_as(&format!("INSERT INTO projects(id,owner_id,name,kind,workspace_root,agent_session_id,agent_host,document_set) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING {COLS}"))
+        .bind(id).bind(owner).bind(label).bind(input.kind).bind(root).bind(input.agent_session_id).bind(host).bind(documents::default_for(docs.as_deref().unwrap_or("off"))).fetch_one(&mut **tx).await?;
     sqlx::query("INSERT INTO project_map_nodes(id,owner_id,project_id,kind,label,basis,evidence) VALUES($1,$2,$3,'core','Core','declared',$4)")
         .bind(db::new_id()).bind(owner).bind(id).bind(Evidence::human().json()).execute(&mut **tx).await?;
     Ok(p)
@@ -124,8 +132,9 @@ pub async fn patch(tx: &mut Tx, id: Uuid, input: Patch) -> ApiResult<Project> {
     let p = locked(tx,id).await?; revision(&p,input.expected_revision)?;
     let label = input.name.as_deref().map(name).transpose()?;
     let instructions = input.instructions.map(|t| crate::context::instructions_text(&t)).transpose()?;
-    Ok(sqlx::query_as(&format!("UPDATE projects SET name=COALESCE($2,name),archived=COALESCE($3,archived),instructions=COALESCE($4,instructions),revision=revision+1,updated_at=now() WHERE id=$1 RETURNING {COLS}"))
-        .bind(id).bind(label).bind(input.archived).bind(instructions).fetch_one(&mut **tx).await?)
+    let docs = input.document_set.map(documents::validate).transpose()?.map(|d| serde_json::to_value(d).unwrap_or_default());
+    Ok(sqlx::query_as(&format!("UPDATE projects SET name=COALESCE($2,name),archived=COALESCE($3,archived),instructions=COALESCE($4,instructions),document_set=COALESCE($5,document_set),revision=revision+1,updated_at=now() WHERE id=$1 RETURNING {COLS}"))
+        .bind(id).bind(label).bind(input.archived).bind(instructions).bind(docs).fetch_one(&mut **tx).await?)
 }
 pub async fn map(tx: &mut Tx, id: Uuid) -> ApiResult<Map> {
     let project = sqlx::query_as(&format!("SELECT {COLS} FROM projects WHERE id=$1 FOR SHARE")).bind(id).fetch_one(&mut **tx).await?;
@@ -136,9 +145,14 @@ pub async fn map(tx: &mut Tx, id: Uuid) -> ApiResult<Map> {
     Ok(Map { project,nodes,edges,complete:false })
 }
 fn basis(value: &str) -> ApiResult<()> { if matches!(value,"declared"|"inferred") { Ok(()) } else { Err(bad("basis must be declared or inferred; observations are recorded only by executed tools")) } }
+pub fn infrastructure_kind(kind:&str)->bool {matches!(kind,"server"|"service"|"database"|"edge"|"repository"|"external")}
 fn edge_valid(kind: &str, from: &str, to: &str) -> bool {
     match kind { "contains" => from=="core" && to=="feature", "implements" => from=="file" && matches!(to,"core"|"feature"),
-        "depends_on" => matches!(from,"feature"|"file") && matches!(to,"core"|"feature"|"file"), "tests" => from=="file", _ => false }
+        "depends_on" => (matches!(from,"feature"|"file") || infrastructure_kind(from)) && (matches!(to,"core"|"feature"|"file") || infrastructure_kind(to)), "tests" => from=="file",
+        "calls"|"routes_to" => infrastructure_kind(from) && infrastructure_kind(to),
+        "runs_on"=>matches!(from,"service"|"database"|"edge") && to=="server",
+        "deploys_to"=>matches!(from,"repository"|"service") && matches!(to,"server"|"service"|"edge"),
+        "stores_in"=>matches!(from,"service"|"server") && matches!(to,"database"|"external"), _ => false }
 }
 pub async fn edit_map(tx: &mut Tx, owner: Uuid, id: Uuid, input: MapPatch, evidence: &Evidence) -> ApiResult<Map> {
     execution::lock(tx,id,true).await?;
@@ -155,7 +169,7 @@ pub async fn edit_map(tx: &mut Tx, owner: Uuid, id: Uuid, input: MapPatch, evide
     }
     for n in input.upsert_nodes {
         let label=name(&n.label)?; basis(&n.basis)?;
-        if n.description.chars().count()>5000 || !matches!(n.kind.as_str(),"core"|"feature"|"file") { return Err(bad("invalid node kind or description exceeds 5000 characters")); }
+        if n.description.chars().count()>5000 || !(matches!(n.kind.as_str(),"core"|"feature"|"file") || infrastructure_kind(&n.kind)) { return Err(bad("invalid node kind or description exceeds 5000 characters")); }
         let path=match (n.kind.as_str(),n.path.as_deref()) { ("file",Some(s))=>Some(relative_path(s,false)?), ("file",None)=>return Err(bad("file nodes require path")), (_,None)=>None, _=>return Err(bad("only file nodes have paths")) };
         let old: Option<(Uuid,String)>=sqlx::query_as("SELECT project_id,kind FROM project_map_nodes WHERE id=$1").bind(n.id).fetch_optional(&mut **tx).await?;
         if old.as_ref().is_some_and(|(project,_)|*project!=id) { return Err(ApiError::NotFound); }
@@ -193,8 +207,8 @@ pub fn impact(map:&Map, start:Uuid, limit:usize)->ApiResult<Value> {
     while let Some(current)=queue.pop_front() {
         for e in &map.edges {
             let next=match e.kind.as_str() {
-                "depends_on" if e.to_id==current=>Some(e.from_id),
-                "implements"|"tests" if e.from_id==current=>Some(e.to_id),
+                "depends_on"|"calls"|"routes_to"|"runs_on"|"stores_in" if e.to_id==current=>Some(e.from_id),
+                "implements"|"tests"|"deploys_to" if e.from_id==current=>Some(e.to_id),
                 "implements"|"tests" if e.to_id==current=>Some(e.from_id),
                 "contains" if e.from_id==current=>Some(e.to_id), _=>None,
             };
@@ -206,23 +220,30 @@ pub fn impact(map:&Map, start:Uuid, limit:usize)->ApiResult<Value> {
     Ok(json!({"project_id":map.project.id,"revision":map.project.revision,"node_ids":ids,"edges":edges,"truncated":truncated,"incomplete":true,"freshness":map.project.map_freshness}))
 }
 
-pub fn tool_definition()->Value { json!({"type":"function","function":{"name":"project_map","description":"Read or edit the current project's incomplete feature/file map. Register designed features under Core; connect actual files using implements, tests and depends_on edges. Dependencies are declared or inferred, never fabricated observations. Get first for IDs and expected_revision; preserve drafts and review conflicts. Project identity and evidence are server-controlled.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["get","edit","impact"]},"patch":{"type":"object"},"node_id":{"type":"string"},"limit":{"type":"integer"}},"required":["action"],"additionalProperties":false}}}) }
+pub fn tool_definition()->Value {
+    let node=json!({"type":"object","properties":{"id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["core","feature","file","server","service","database","edge","repository","external"]},"label":{"type":"string"},"description":{"type":"string"},"path":{"type":"string","description":"Project-relative actual file path, only for file nodes."},"basis":{"type":"string","enum":["declared","inferred"]}},"required":["id","kind","label"],"additionalProperties":false});
+    let edge=json!({"type":"object","properties":{"id":{"type":"string","format":"uuid"},"from_id":{"type":"string","format":"uuid"},"to_id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["contains","implements","tests","depends_on","calls","routes_to","runs_on","deploys_to","stores_in"]},"basis":{"type":"string","enum":["declared","inferred"]},"note":{"type":"string"}},"required":["id","from_id","to_id","kind"],"additionalProperties":false});
+    json!({"type":"function","function":{"name":"project_map","description":"Read or SAVE this project's code/infrastructure map. When asked to map features, actually edit the map: an infrastructure-only map is not a feature map. Inspect representative source, save small batches, then verify. Do not ask the user to repeat an authorized edit. get returns paginated IDs plus project.revision. edit requires patch.expected_revision INSIDE patch, alongside upsert_nodes/upsert_edges; max 100 operations per edit. Generate valid UUIDs for new nodes/edges and reuse existing IDs. contains: Core -> feature; implements/tests: actual file -> feature; depends_on: dependent -> dependency. Reference concrete files, not wildcard paths. Infrastructure edges: calls, routes_to, runs_on, deploys_to, stores_in. Label declared/inferred evidence honestly. Never store secrets. On revision conflict, get again and rebase the same edit; inspection tools can themselves advance revision. Project identity and evidence are server-controlled.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["get","edit","impact"]},"patch":{"type":"object","properties":{"expected_revision":{"type":"integer"},"upsert_nodes":{"type":"array","items":node},"upsert_edges":{"type":"array","items":edge},"delete_node_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"delete_edge_ids":{"type":"array","items":{"type":"string","format":"uuid"}}},"required":["expected_revision"],"additionalProperties":false},"node_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["action"],"additionalProperties":false}}})
+}
+
 pub async fn tool(pool:&PgPool,owner:Uuid,ctx:&execution::Context,message:Uuid,run:Uuid,args:&Value)->anyhow::Result<Value> {
-    anyhow::ensure!(args.as_object().is_some_and(|args|args.keys().all(|k|matches!(k.as_str(),"action"|"patch"|"node_id"|"limit"))),"project_map accepts only action, patch, node_id and limit; project identity is server-controlled");
+    anyhow::ensure!(args.as_object().is_some_and(|args|args.keys().all(|k|matches!(k.as_str(),"action"|"patch"|"node_id"|"limit"|"offset"))),"Use action=edit with patch.expected_revision, patch.upsert_nodes and patch.upsert_edges. expected_revision belongs INSIDE patch. Allowed top-level fields: action, patch, node_id, limit, offset. Project identity is server-controlled");
     let mut tx=db::tenant_tx(pool,owner).await?;
     execution::lock(&mut tx,ctx.id,true).await?;
     anyhow::ensure!(execution::resolve(&mut tx,ctx.id).await? == *ctx,"project execution binding changed");
     let out=match args["action"].as_str() {
-        Some("get")=> model_map(map(&mut tx,ctx.id).await?),
+        Some("get")=> model_map_page(map(&mut tx,ctx.id).await?,args["offset"].as_u64().unwrap_or(0).min(2000) as usize,args["limit"].as_u64().unwrap_or(50).clamp(1,100) as usize),
         Some("edit")=> { let patch:MapPatch=serde_json::from_value(args["patch"].clone())?; let evidence=Evidence {source:"model",message_id:Some(message),run_id:Some(run)}; model_map(edit_map(&mut tx,owner,ctx.id,patch,&evidence).await?) },
         Some("impact")=> { let start=args["node_id"].as_str().ok_or_else(||bad("node_id required"))?.parse()?; impact(&map(&mut tx,ctx.id).await?,start,args["limit"].as_u64().unwrap_or(100) as usize)? },
         _=>return Err(bad("action must be get, edit or impact").into()),
     };tx.commit().await?;Ok(out)
 }
-pub fn model_map(mut map:Map)->Value {
-    let total_nodes=map.nodes.len();let total_edges=map.edges.len();map.nodes.truncate(50);map.edges.truncate(100);
-    // Keep structured output bounded; full descriptions remain available to clients.
-    for n in &mut map.nodes { n.description=n.description.chars().take(300).collect(); }
-    for e in &mut map.edges { e.note=e.note.chars().take(200).collect(); }
-    json!({"project":map.project,"nodes":map.nodes,"edges":map.edges,"complete":false,"truncated":total_nodes>50||total_edges>100,"total_nodes":total_nodes,"total_edges":total_edges})
+pub fn model_map(map:Map)->Value {model_map_page(map,0,50)}
+fn model_map_page(mut map:Map,offset:usize,limit:usize)->Value {
+    let total_nodes=map.nodes.len();let total_edges=map.edges.len();
+    map.nodes.sort_by_key(|n|match n.kind.as_str() {"core"=>0,"feature"=>1,"file"=>3,_=>2});
+    let nodes:Vec<_>=map.nodes.iter().skip(offset).take(limit).map(|n|json!({"id":n.id,"kind":n.kind,"label":n.label,"description":n.description.chars().take(300).collect::<String>(),"path":n.path,"basis":n.basis,"freshness":n.freshness})).collect();
+    let edges:Vec<_>=map.edges.iter().skip(offset*2).take(limit*2).map(|e|json!({"id":e.id,"from_id":e.from_id,"to_id":e.to_id,"kind":e.kind,"basis":e.basis,"note":e.note.chars().take(200).collect::<String>()})).collect();
+    let more=offset+limit<total_nodes||(offset+limit)*2<total_edges;
+    json!({"project":{"id":map.project.id,"name":map.project.name,"revision":map.project.revision,"map_freshness":map.project.map_freshness},"nodes":nodes,"edges":edges,"complete":false,"truncated":more||offset>0,"next_offset":if more {Some(offset+limit)} else {None},"total_nodes":total_nodes,"total_edges":total_edges})
 }

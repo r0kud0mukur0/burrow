@@ -3,8 +3,11 @@ import { openIntegrationScope } from './integration-scopes.js';
 // the inline cards in a chat, and the per-user live events stream.
 
 import { request, stream } from './api.js';
-import { h, toast, openModal, confirmDialog, formatDate } from './ui.js';
+import { h, toast, openModal, confirmDialog, confirmUnsaved, segmented, formatDate } from './ui.js';
 import { memoryManager } from './lifeos.js';
+import { renderMarkdown } from './markdown.js';
+import { handleCodeCopy } from './copy-feedback.js';
+import { parseSkillMd, buildSkillMd, serverReading, nameProblem, cleanTags, NEW_SKILL_BODY, MAX_DESCRIPTION, MAX_BODY } from './skill-form.js';
 
 // ---------- cards ----------
 
@@ -16,7 +19,7 @@ const STATUS_LABEL = {
   expired: 'Expired',
 };
 
-const KIND_LABEL = { memory: 'Memory', skill: 'Skill' };
+const KIND_LABEL = { memory: 'Memory', skill: 'Skill', mcp: 'MCP server' };
 
 function reasonsOf(card) {
   return Array.isArray(card.taint_reasons) ? card.taint_reasons : [];
@@ -26,7 +29,7 @@ function reasonsOf(card) {
 export function cardNode(card, onChange) {
   const node = h('div', { class: `learned-card status-${card.status}`, dataset: { cardId: card.id } });
   node.append(h('div', { class: 'learned-head' },
-    h('span', { class: 'learned-kind', text: `Learned · ${KIND_LABEL[card.kind] || card.kind}` }),
+    h('span', { class: 'learned-kind', text: `${card.proposal?.source_url ? 'Imported' : 'Learned'} · ${KIND_LABEL[card.kind] || card.kind}` }),
     h('span', { class: `chip chip-${card.status}`, text: STATUS_LABEL[card.status] || card.status }),
   ));
   node.append(h('div', { class: 'learned-summary', text: card.summary || '' }));
@@ -90,6 +93,26 @@ function proposalDetail(card) {
       return `${s.name || ''}: ${s.description || ''}\n\n${s.body || ''}`.trim();
     }
     case 'skill_delete': return p.name || card.skill_name || '';
+    case 'skill_import': {
+      const sn = p.snapshot || {};
+      const files = (p.files || []).map((f) => f[0]).join(', ');
+      return `From ${p.source_url || ''}
+
+${sn.name || ''}: ${sn.description || ''}${files ? `
+Files: ${files}` : ''}
+
+${sn.body || ''}`.trim();
+    }
+    case 'mcp_add': {
+      const m = p.server || {};
+      return `From ${p.source_url || ''}
+
+${m.name || ''} (${m.transport || ''})
+${m.url || m.command || ''}
+${m.description || ''}
+
+It is added switched off; turn it on in Integrations after approving.`.trim();
+    }
     default: return '';
   }
 }
@@ -158,6 +181,7 @@ export function openLearning({ onChanged, page = false, container = null, sectio
     ['learned', 'Learned'],
     ['memory', 'Memory'],
     ['skills', 'Skills'],
+    ['groups', 'Tool groups'],
     ['library', 'Skill library'],
     ['options', 'Options'],
   ];
@@ -166,7 +190,10 @@ export function openLearning({ onChanged, page = false, container = null, sectio
   const panel = container || h('div', { class: 'tab-panel', role: 'tabpanel', id: 'learning-panel' });
   // A routed container stays where it is; only the dialog wraps the panel.
   const content = container ? null : h('div', { class: 'learning' }, tabBar, panel);
-  const modal = container ? { close() {}, body: container, dialog: container } : openModal({ page, title: 'Memory & skills', content });
+  // Set while the skill editor is open: asks before its unsaved changes are lost.
+  let leaveGuard = null;
+  const mayLeave = async () => !leaveGuard || !!(await leaveGuard());
+  const modal = container ? { close() {}, body: container, dialog: container } : openModal({ page, title: 'Memory & skills', content, beforeClose: mayLeave });
   if (!container) modal.dialog.classList.add('modal-wide');
 
   let current = section;
@@ -174,7 +201,7 @@ export function openLearning({ onChanged, page = false, container = null, sectio
   for (const [key, label] of container ? [] : tabs) {
     const b = h('button', {
       class: 'tab', type: 'button', role: 'tab', text: label, id: `learning-tab-${key}`,
-      'aria-controls': 'learning-panel', tabindex: key === current ? '0' : '-1', onclick: () => show(key),
+      'aria-controls': 'learning-panel', tabindex: key === current ? '0' : '-1', onclick: () => guardedShow(key),
     });
     buttons.set(key, b);
     tabBar.append(b);
@@ -189,13 +216,19 @@ export function openLearning({ onChanged, page = false, container = null, sectio
     if (next === null) return;
     event.preventDefault();
     const key = tabs[next][0];
-    show(key);
-    buttons.get(key).focus();
+    guardedShow(key).then((moved) => { if (moved) buttons.get(key).focus(); });
   });
+
+  async function guardedShow(key) {
+    if (!(await mayLeave())) return false;
+    show(key);
+    return true;
+  }
 
   const changed = (card) => { onChanged?.(card); show(current); };
 
   function show(key) {
+    leaveGuard = null;
     current = key;
     for (const [k, b] of buttons) {
       b.classList.toggle('active', k === key);
@@ -204,7 +237,7 @@ export function openLearning({ onChanged, page = false, container = null, sectio
     }
     if (!container) panel.setAttribute('aria-labelledby', `learning-tab-${key}`);
     panel.replaceChildren(h('p', { class: 'muted small', role: 'status', text: 'Loading…' }));
-    const loaders = { learned: loadLearned, review: () => loadLearned('review'), recent: () => loadLearned('recent'), memory: loadMemory, skills: loadSkills, library: loadLibrary, options: loadOptions };
+    const loaders = { learned: loadLearned, review: () => loadLearned('review'), recent: () => loadLearned('recent'), memory: loadMemory, skills: loadSkills, groups: loadGroups, library: loadLibrary, options: loadOptions };
     loaders[key]().catch((error) => {
       panel.replaceChildren(h('p', { class: 'form-error', role: 'alert', text: error.message || "Can't reach the server" }));
     });
@@ -240,10 +273,74 @@ export function openLearning({ onChanged, page = false, container = null, sectio
 
   async function loadMemory() { panel.replaceChildren(memoryManager()); }
 
+  // Skills grouped by tool: on everywhere, or off except chosen projects.
+  async function loadGroups() {
+    const [groups, pending, projectPage] = await Promise.all([
+      request('/v1/skills/groups'),
+      request('/v1/skills/groups/suggestions', { query: { status: 'pending' } }),
+      request('/v1/projects', { query: { limit: 200 } }).catch(() => ({ data: [] })),
+    ]);
+    const projects = projectPage?.data || [];
+    const projectName = (id) => projects.find((p) => p.id === id)?.name || 'a project';
+    const out = [h('div', { class: 'skills-top' },
+      h('p', { class: 'muted small', text: 'Skills for one tool, such as Stripe or Twilio, kept together. Turn a group off to keep its skills out of chats, then on for the projects that use that tool. When a project chat mentions a tool that is off there, Burrow suggests turning it on.' }),
+      h('button', { class: 'btn small', type: 'button', text: 'Group skills by tool', onclick: () => act(async () => {
+        const r = await request('/v1/skills/groups/auto', { method: 'POST', body: {} });
+        toast(r.grouped ? `${r.grouped} skills grouped` : 'No new skills to group');
+        show('groups');
+      }) }),
+    )];
+    const suggestions = pending?.data || [];
+    if (suggestions.length) {
+      out.push(h('h3', { class: 'sub', text: 'Suggested' }));
+      for (const x of suggestions) {
+        out.push(h('div', { class: 'skill-row' },
+          h('div', { class: 'skill-name', text: `${x.group_name} for ${x.project_name}` }),
+          h('div', { class: 'skill-desc', text: x.reason }),
+          h('div', { class: 'row-actions' },
+            h('button', { class: 'btn small primary', type: 'button', text: `Turn on ${x.skills} skills`, onclick: () => act(async () => { await request(`/v1/skills/groups/suggestions/${x.id}/accept`, { method: 'POST', body: {} }); show('groups'); }) }),
+            h('button', { class: 'btn small', type: 'button', text: 'Dismiss', onclick: () => act(async () => { await request(`/v1/skills/groups/suggestions/${x.id}/dismiss`, { method: 'POST', body: {} }); show('groups'); }) }))));
+      }
+    }
+    const list = groups?.data || [];
+    out.push(h('h3', { class: 'sub', text: `Groups (${list.length})` }));
+    if (!list.length) out.push(h('p', { class: 'muted small', text: 'No groups yet. Choose Group skills by tool to sort your skills.' }));
+    for (const g of list) {
+      const where = g.everywhere ? 'On everywhere' : g.project_ids.length ? `On in ${g.project_ids.map(projectName).join(', ')}` : 'Off everywhere';
+      const put = (body) => act(async () => { await request(`/v1/skills/groups/${encodeURIComponent(g.key)}`, { method: 'PUT', body: { ...body, name: g.name } }); show('groups'); });
+      out.push(h('div', { class: 'skill-row' },
+        h('div', { class: 'skill-name', text: g.name }),
+        h('div', { class: 'muted tiny', text: `${g.skills} skills · ${where}` }),
+        h('details', {}, h('summary', { class: 'muted small', text: 'Skills and keywords' }),
+          h('p', { class: 'small', text: g.skill_names.join(', ') || 'No skills' }),
+          h('p', { class: 'muted tiny', text: `Suggested when a chat mentions: ${g.keywords.join(', ')}` })),
+        h('div', { class: 'row-actions' },
+          g.everywhere
+            ? h('button', { class: 'btn small', type: 'button', text: 'Turn off', onclick: () => put({ everywhere: false, project_ids: [] }) })
+            : h('button', { class: 'btn small', type: 'button', text: 'Turn on everywhere', onclick: () => put({ everywhere: true, project_ids: [] }) }),
+          h('button', { class: 'btn small', type: 'button', text: 'Choose projects', onclick: () => chooseProjects(g, projects, (ids) => put({ everywhere: false, project_ids: ids })) }))));
+    }
+    if (groups?.ungrouped) out.push(h('p', { class: 'muted tiny', text: `${groups.ungrouped} skills aren't tied to one tool and stay on everywhere.` }));
+    panel.replaceChildren(...out);
+  }
+
+  function chooseProjects(g, projects, save) {
+    const boxes = projects.map((p) => h('input', { type: 'checkbox', value: p.id, checked: !g.everywhere && g.project_ids.includes(p.id) }));
+    const body = h('div', { class: 'life-panel' },
+      h('p', { class: 'muted small', text: `${g.name} skills are used only in the projects you tick, and stay out of every other chat.` }),
+      ...projects.map((p, i) => h('label', { class: 'life-checkbox' }, boxes[i], p.name)),
+      h('div', { class: 'row-actions' }, h('button', { class: 'btn primary', type: 'button', text: 'Save', onclick: () => { dialog.close(); save(boxes.filter((b) => b.checked).map((b) => b.value)); } })));
+    const dialog = openModal({ title: `${g.name}: projects`, content: body });
+  }
+
+  async function act(fn) {
+    try { await fn(); } catch (error) { toast(error.message || "Can't reach the server"); }
+  }
+
   async function loadLibrary() {
     const all = (await request('/v1/skills/catalog'))?.data || [];
     if (!all.length) {
-      panel.replaceChildren(h('p', { class: 'muted small', text: 'This server has no skill library yet. An admin can add one (HARNESS_SKILL_CATALOG_DIR).' }));
+      panel.replaceChildren(h('p', { class: 'muted small', text: 'No skill catalog is installed on this server.' }));
       return;
     }
     const search = h('input', { type: 'search', class: 'input', placeholder: `Search ${all.length} skills`, 'aria-label': 'Search the skill library' });
@@ -426,30 +523,250 @@ export function openLearning({ onChanged, page = false, container = null, sectio
     }
   }
 
+  // The skill editor: a form over SKILL.md (name, description, tags,
+  // instructions), with "Edit as file" for the raw text. skill-form.js does the
+  // conversion and keeps every frontmatter key the form doesn't show.
   function skillEditor(d) {
     const creating = !d;
-    const name = h('input', { class: 'input', type: 'text', placeholder: 'skill-name', 'aria-label': 'Skill name', spellcheck: 'false' });
-    const md = h('textarea', { class: 'input mono', rows: '18', 'aria-label': 'SKILL.md', spellcheck: 'false' });
-    md.value = d ? d.skill_md : '---\nname: \ndescription: \ntags: []\n---\n\n## When to use\n\n## Steps\n1. \n';
-    const save = h('button', { class: 'btn primary', type: 'button', text: 'Save', onclick: () => submit() });
-    const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => (d ? skillDetail(d.skill.name) : show('skills')) });
-    const out = [h('h3', { class: 'sub', text: creating ? 'New skill' : `Edit ${d.skill.name}` })];
-    if (creating) out.push(h('label', { class: 'field' }, h('span', { text: 'Name (lowercase, dashes)' }), name));
-    out.push(h('label', { class: 'field' }, h('span', { text: 'SKILL.md' }), md), h('div', { class: 'modal-actions' }, cancel, save));
-    panel.replaceChildren(...out);
+    const initial = d ? (d.skill_md || '') : buildSkillMd({ name: '', description: '', tags: [], body: NEW_SKILL_BODY });
+    let fields = parseSkillMd(initial);
+    let mode = fields.ok ? 'form' : 'file';
+    let tags = [...fields.tags];
+    let nameTouched = false;
+    let saving = false;
+    const uid = `skill-ed-${Math.random().toString(36).slice(2, 8)}`;
 
-    async function submit() {
-      try {
-        if (creating) {
-          const created = await request('/v1/skills', { method: 'POST', body: { name: name.value.trim() || undefined, skill_md: md.value } });
-          skillDetail(created.skill.name);
-        } else {
-          await request(`/v1/skills/${encodeURIComponent(d.skill.name)}`, { method: 'PATCH', body: { skill_md: md.value } });
-          skillDetail(d.skill.name);
-        }
-      } catch (error) {
-        toast(error.message || "Can't reach the server");
+    // Name (only when creating; an existing skill's name is fixed).
+    const nameInput = h('input', { class: 'input mono', type: 'text', id: `${uid}-name`, placeholder: 'deploy-to-vm', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', maxlength: '64', 'aria-describedby': `${uid}-name-hint` });
+    const nameHint = h('p', { class: 'field-hint', id: `${uid}-name-hint`, 'aria-live': 'polite', text: 'Lowercase letters, digits and dashes.' });
+    const checkName = () => {
+      const problem = nameTouched ? nameProblem(nameInput.value.trim()) : '';
+      nameHint.textContent = problem || 'Lowercase letters, digits and dashes.';
+      nameHint.classList.toggle('error', !!problem);
+      nameInput.setAttribute('aria-invalid', problem ? 'true' : 'false');
+      return problem;
+    };
+    nameInput.addEventListener('input', () => { nameTouched = true; checkName(); });
+    nameInput.addEventListener('blur', () => { if (nameInput.value) { nameTouched = true; checkName(); } });
+
+    // Description.
+    const descInput = h('textarea', { class: 'input skill-desc-input', id: `${uid}-desc`, rows: '2', maxlength: String(MAX_DESCRIPTION), placeholder: 'e.g. When the user asks to deploy the app to the VM', 'aria-describedby': `${uid}-desc-hint` });
+    // The server reads the description as one line.
+    descInput.addEventListener('keydown', (event) => { if (event.key === 'Enter') event.preventDefault(); });
+
+    // Tags as chips: type, then Enter or comma.
+    const tagInput = h('input', { type: 'text', id: `${uid}-tags`, placeholder: 'Add a tag', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', 'aria-describedby': `${uid}-tags-hint` });
+    const tagList = h('ul', { class: 'skill-tag-list', 'aria-label': 'Tags' });
+    const tagBox = h('div', { class: 'skill-tags', onclick: (event) => { if (event.target === tagBox || event.target === tagList) tagInput.focus(); } }, tagList, tagInput);
+    const renderTags = () => {
+      tagList.replaceChildren(...tags.map((t, i) => h('li', { class: 'chip skill-tag' },
+        h('span', { class: 'skill-tag-text', text: t }),
+        h('button', { class: 'skill-tag-remove', type: 'button', 'aria-label': `Remove tag ${t}`, text: '×', onclick: () => { tags.splice(i, 1); renderTags(); tagInput.focus(); } }),
+      )));
+    };
+    const commitTags = () => {
+      const added = cleanTags([tagInput.value]);
+      tagInput.value = '';
+      if (!added.length) return;
+      tags = cleanTags([...tags, ...added]);
+      renderTags();
+    };
+    tagInput.addEventListener('keydown', (event) => {
+      if ((event.key === 'Enter' || event.key === ',') && !event.isComposing) {
+        event.preventDefault();
+        commitTags();
+      } else if (event.key === 'Backspace' && !tagInput.value && tags.length) {
+        tags.pop();
+        renderTags();
       }
+    });
+    tagInput.addEventListener('input', () => { if (tagInput.value.includes(',')) commitTags(); });
+    tagInput.addEventListener('blur', commitTags);
+
+    // Instructions, with Write / Preview.
+    const bodyInput = h('textarea', { class: 'input mono skill-body-input', id: `${uid}-body`, rows: '14', spellcheck: 'true', 'aria-label': 'Instructions' });
+    const preview = h('div', { class: 'answer skill-preview', hidden: true, tabindex: '0', 'aria-label': 'Instructions preview' });
+    preview.addEventListener('click', handleCodeCopy);
+    const bodyTabs = segmented([{ value: 'write', label: 'Write' }, { value: 'preview', label: 'Preview' }], 'write', (value) => {
+      const showPreview = value === 'preview';
+      if (showPreview) preview.innerHTML = bodyInput.value.trim() ? renderMarkdown(bodyInput.value) : '<p class="muted">Nothing to preview yet.</p>';
+      preview.hidden = !showPreview;
+      bodyInput.hidden = showPreview;
+    }, { label: 'Instructions view', compact: true });
+
+    const extrasNote = h('p', { class: 'muted tiny skill-extras' });
+
+    // File view.
+    const fileInput = h('textarea', { class: 'input mono skill-file-input', id: `${uid}-file`, rows: '20', spellcheck: 'false', 'aria-label': 'SKILL.md', 'aria-describedby': `${uid}-file-note` });
+    const fileNote = h('p', { class: 'field-hint', id: `${uid}-file-note`, role: 'status' });
+
+    const formView = h('div', { class: 'skill-form' },
+      creating ? h('div', { class: 'field' }, h('label', { for: nameInput.id, text: 'Name' }), nameInput, nameHint) : null,
+      h('div', { class: 'field' },
+        h('label', { for: descInput.id, text: 'Description' }), descInput,
+        h('p', { class: 'field-hint', id: `${uid}-desc-hint`, text: 'When should Burrow use this skill?' })),
+      h('div', { class: 'field' },
+        h('label', { for: tagInput.id, text: 'Tags' }), tagBox,
+        h('p', { class: 'field-hint', id: `${uid}-tags-hint`, text: 'Press Enter or type a comma to add a tag.' })),
+      h('div', { class: 'field' },
+        h('div', { class: 'skill-body-head' }, h('label', { for: bodyInput.id, text: 'Instructions' }), bodyTabs),
+        bodyInput, preview),
+      extrasNote,
+    );
+    const fileView = h('div', { class: 'skill-file' }, fileNote, fileInput);
+
+    const toggle = h('button', { class: 'link-btn', type: 'button', onclick: () => switchMode() });
+    const error = h('p', { class: 'form-error', role: 'alert' });
+    const save = h('button', { class: 'btn primary', type: 'button', text: creating ? 'Create skill' : 'Save', onclick: () => submit() });
+    const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => leave() });
+
+    panel.replaceChildren(
+      h('div', { class: 'skill-editor-head' },
+        h('h3', { class: 'sub', text: creating ? 'New skill' : `Edit ${d.skill.name}` }), toggle),
+      formView, fileView, error,
+      h('div', { class: 'modal-actions' }, cancel, save),
+    );
+
+    fillForm(fields);
+    if (mode === 'file') {
+      fileInput.value = initial;
+      fileNote.textContent = `This file can't be shown as a form: ${fields.error} Edit it as a file; nothing is lost.`;
+    }
+    applyMode();
+    leaveGuard = () => !dirty() || confirmUnsaved(async () => !!(await submit({ stay: true })));
+    (creating ? nameInput : mode === 'form' ? descInput : fileInput).focus();
+
+    function fillForm(p) {
+      if (!p.ok) return;
+      if (creating) { nameInput.value = p.name; nameTouched = !!p.name; checkName(); }
+      descInput.value = p.description;
+      tags = [...p.tags];
+      renderTags();
+      bodyInput.value = p.body;
+      bodyTabs.set('write');
+      bodyInput.hidden = false;
+      preview.hidden = true;
+      const keys = Object.keys(p.extra);
+      extrasNote.textContent = keys.length ? `Also kept from the file: ${keys.join(', ')}. Use “Edit as file” to change them.` : '';
+      extrasNote.hidden = !keys.length;
+    }
+
+    function applyMode() {
+      formView.hidden = mode !== 'form';
+      fileView.hidden = mode !== 'file';
+      toggle.textContent = mode === 'form' ? 'Edit as file' : 'Edit as form';
+      toggle.setAttribute('aria-pressed', mode === 'file' ? 'true' : 'false');
+    }
+
+    function current() {
+      if (mode === 'file') return fileInput.value;
+      const pending = cleanTags([tagInput.value]);
+      return buildSkillMd({
+        ...fields,
+        name: creating ? nameInput.value.trim() : fields.name,
+        description: descInput.value,
+        tags: cleanTags([...tags, ...pending]),
+        body: bodyInput.value,
+      });
+    }
+
+    function dirty() {
+      return current() !== initial;
+    }
+
+    function switchMode() {
+      error.textContent = '';
+      if (mode === 'form') {
+        commitTags();
+        fileInput.value = current();
+        fileNote.textContent = 'The whole SKILL.md: frontmatter between the “---” lines, then the instructions.';
+        mode = 'file';
+        applyMode();
+        fileInput.focus();
+        return;
+      }
+      const p = parseSkillMd(fileInput.value);
+      if (!p.ok) {
+        fileNote.textContent = `Can't switch to the form: ${p.error}`;
+        fileNote.classList.add('error');
+        fileInput.focus();
+        return;
+      }
+      fileNote.classList.remove('error');
+      fields = p;
+      fillForm(p);
+      mode = 'form';
+      applyMode();
+      descInput.focus();
+    }
+
+    // Checks the server would make, shown before the round trip.
+    function problem() {
+      if (mode === 'file') return null;
+      if (creating) {
+        nameTouched = true;
+        const n = checkName();
+        if (n) return [n, nameInput];
+      }
+      const desc = descInput.value.trim();
+      if (!desc) return ['Add a description: when should Burrow use this skill?', descInput];
+      if (desc.length > MAX_DESCRIPTION) return [`The description is over ${MAX_DESCRIPTION} characters.`, descInput];
+      if (!bodyInput.value.trim()) return ['Add instructions.', bodyInput];
+      if (bodyInput.value.length > MAX_BODY) return [`The instructions are over ${MAX_BODY.toLocaleString()} characters; move detail into supporting files.`, bodyInput];
+      return null;
+    }
+
+    // Returns the saved skill's name, or false.
+    async function submit({ stay = false } = {}) {
+      if (saving) return false;
+      commitTags();
+      const bad = problem();
+      if (bad) {
+        error.textContent = bad[0];
+        if (bad[1] === bodyInput && bodyInput.hidden) { bodyTabs.set('write'); bodyInput.hidden = false; preview.hidden = true; }
+        bad[1].focus();
+        return false;
+      }
+      error.textContent = '';
+      const skillMd = current();
+      saving = true;
+      save.disabled = true;
+      try {
+        let saved;
+        if (creating) {
+          const name = mode === 'form' ? nameInput.value.trim() : undefined;
+          const created = await request('/v1/skills', { method: 'POST', body: { name, skill_md: skillMd } });
+          saved = created.skill.name;
+        } else {
+          const body = { skill_md: skillMd };
+          // The server keeps the old tags when the file has none; say so explicitly.
+          if (!serverReading(skillMd).triggers.length) body.triggers = [];
+          await request(`/v1/skills/${encodeURIComponent(d.skill.name)}`, { method: 'PATCH', body });
+          saved = d.skill.name;
+        }
+        leaveGuard = null;
+        if (!stay) skillDetail(saved);
+        return saved;
+      } catch (err) {
+        error.textContent = err.message || "Can't reach the server";
+        return false;
+      } finally {
+        saving = false;
+        save.disabled = false;
+      }
+    }
+
+    async function leave() {
+      let saved = null;
+      if (dirty()) {
+        let savedName = null;
+        const ok = await confirmUnsaved(async () => { savedName = await submit({ stay: true }); return !!savedName; });
+        if (!ok) return;
+        saved = savedName;
+      }
+      leaveGuard = null;
+      if (saved || d) skillDetail(saved || d.skill.name);
+      else show('skills');
     }
   }
 

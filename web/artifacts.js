@@ -1,6 +1,6 @@
 import { request } from './api.js';
 import { installArtifact, setArtifactApp } from './artifact-pwa.js';
-import { h, toast, openModal, confirmDialog, formatDate } from './ui.js';
+import { h, toast, openModal, confirmDialog, promptDialog, formatDate } from './ui.js';
 import { clone, downloadText, safeFilename, importText } from './artifact-utils.js';
 import { SheetEditor, defaultSheetDocument, validateSheetDocument, csvFromSheet, importCSV } from './sheet.js';
 import { WhiteboardEditor, defaultWhiteboardDocument, validateWhiteboardDocument } from './whiteboard.js';
@@ -41,8 +41,8 @@ export class Artifacts {
     return this.showLibrary(true);
   }
 
-  stop(force = false) {
-    if (!force && this.dirty && !window.confirm('Leave this artifact with unsaved changes? Your local draft will be discarded.')) return false;
+  async stop(force = false) {
+    if (!force && this.dirty && !await confirmDialog({ title: 'Leave this artifact?', message: 'You have unsaved changes. Your local draft will be discarded.', confirmLabel: 'Discard and leave' })) return false;
     this.token++;
     clearInterval(this.pollTimer);
     this.pollTimer = 0;
@@ -57,8 +57,8 @@ export class Artifacts {
     return true;
   }
 
-  canReplace() {
-    return !this.dirty || window.confirm('Replace the local unsaved draft? Export it first if you need a copy.');
+  async canReplace() {
+    return !this.dirty || await confirmDialog({ title: 'Discard your unsaved draft?', message: 'Export it first if you need a copy.', confirmLabel: 'Discard draft' });
   }
 
   setTitle(title) {
@@ -66,7 +66,7 @@ export class Artifacts {
   }
 
   async showLibrary(force = false) {
-    if (!force && !this.canReplace()) return;
+    if (!force && !await this.canReplace()) return;
     const token = ++this.token;
     clearInterval(this.pollTimer);
     this.artifact = null;
@@ -132,7 +132,7 @@ export class Artifacts {
   }
 
   async renameFromLibrary(artifact) {
-    const title = window.prompt('Artifact title', artifact.title)?.trim();
+    const title = await promptDialog({ title: 'Rename artifact', label: 'Title', value: artifact.title, confirmLabel: 'Rename' });
     if (!title || title === artifact.title) return;
     try {
       await request(`/v1/artifacts/${artifact.id}`, { method: 'PATCH', body: { title } });
@@ -155,7 +155,7 @@ export class Artifacts {
   }
 
   async openArtifact(id, { force = false } = {}) {
-    if (!force && this.artifact?.id !== id && !this.canReplace()) return;
+    if (!force && this.artifact?.id !== id && !await this.canReplace()) return;
     const token = ++this.token;
     clearInterval(this.pollTimer);
     this.root.replaceChildren(h('div', { class: 'artifact-loading', role: 'status', text: 'Loading artifact…' }));
@@ -262,7 +262,7 @@ export class Artifacts {
       h('span', { text: ' Your unsaved draft is still here. Reload the latest version, keep editing without overwriting, or save your draft as a new artifact.' }),
       h('div', { class: 'artifact-conflict-actions' },
         h('button', { class: 'btn small-btn', type: 'button', text: 'Reload latest', onclick: async () => {
-          if (!this.canReplace()) return;
+          if (!await this.canReplace()) return;
           await this.openArtifact(this.artifact.id, { force: true });
         } }),
         h('button', { class: 'btn small-btn', type: 'button', text: 'Keep local draft', onclick: () => {
@@ -318,6 +318,11 @@ export class Artifacts {
     }
   }
 
+  isEditingField() {
+    const active = document.activeElement;
+    return !!active && this.root.contains(active) && (active.matches('input, textarea, select') || active.isContentEditable);
+  }
+
   async poll() {
     if (!this.artifact || this.saving) return;
     const id = this.artifact.id;
@@ -330,6 +335,12 @@ export class Artifacts {
           this.conflict = true;
           this.conflictAcknowledged = false;
           this.renderStatus();
+        } else if (this.isEditingField()) {
+          // Reloading rebuilds the editor. While a field here has focus (the
+          // title being typed, a sheet cell, a label), wait for a later poll
+          // so the text and focus are not wiped mid-edit.
+          if (this.error === 'Refresh failed; local changes are preserved.') { this.error = ''; this.renderStatus(); }
+          return;
         } else {
           await this.openArtifact(id, { force: true });
           return;
@@ -417,7 +428,7 @@ export class Artifacts {
       for (const revision of response.data) {
         const restore = h('button', { class: 'btn small-btn', type: 'button', text: 'Restore', disabled: !this.artifact.can_edit || revision.revision === this.baseRevision });
         restore.addEventListener('click', async () => {
-          if (this.dirty && !this.canReplace()) return;
+          if (this.dirty && !await this.canReplace()) return;
           restore.disabled = true;
           try {
             const result = await request(`/v1/artifacts/${artifactId}/history/${revision.revision}/restore`, { method: 'POST', body: { revision: this.baseRevision } });
@@ -436,7 +447,7 @@ export class Artifacts {
         });
         body.append(h('details', { class: 'artifact-revision' },
           h('summary', {}, h('span', { text: `Revision ${revision.revision} · ${revision.actor_email} · ${new Date(revision.created_at).toLocaleString()}` }), restore),
-          h('pre', { text: JSON.stringify(revision.document, null, 2) }),
+          h('p', { class: 'muted small', text: revisionSummary(this.artifact.kind, revision.document) }),
         ));
       }
     } catch (error) {
@@ -507,4 +518,19 @@ export class Artifacts {
     });
     await load();
   }
+}
+
+/** A short description of a saved revision's contents, instead of its raw JSON. */
+function revisionSummary(kind, doc) {
+  const n = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+  try {
+    if (kind === 'sheet') {
+      const tabs = doc?.tabs || [];
+      const cells = tabs.reduce((sum, tab) => sum + Object.keys(tab.cells || {}).length, 0);
+      return `${n(tabs.length, 'tab')} · ${n(cells, 'filled cell')}`;
+    }
+    if (kind === 'whiteboard') return n((doc?.elements || []).length, 'item') + (doc?.connectors?.length ? ` · ${n(doc.connectors.length, 'connector')}` : '');
+    if (kind === 'dashboard') return n((doc?.charts || []).length, 'chart');
+  } catch { /* fall through */ }
+  return 'Saved version';
 }

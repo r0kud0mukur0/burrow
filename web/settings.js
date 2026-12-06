@@ -9,15 +9,21 @@ import { openLibrary } from './library.js';
 import { openAdmin } from './admin.js';
 import { renderAdminAutomations } from './automations.js';
 import { sandboxSection } from './sandbox-settings.js';
+import { cloudApisSection } from './cloud-apis.js';
+import { rolesSection } from './roles.js';
+import { whatsappSection } from './whatsapp.js';
+import { githubSection } from './github.js';
+import { toolApprovalsSection } from './tool-approvals.js';
 
-const UI_VERSION = 'ui-20261201b';
+export const UI_VERSION = 'ui-20261201b';
 
 const TITLES = {
-  account: 'Account', devices: 'Signed-in devices', instructions: 'Custom instructions', advisor: 'Advisor', coding: 'Claude Code and Codex',
-  prompts: 'Prompts', presets: 'Presets', sandbox: 'Your workspace', privacy: 'Privacy', about: 'About',
-  users: 'Users', invite: 'Invite someone', automations: 'Automations for everyone', usage: 'Usage', groups: 'Groups', signin: 'Sign-in options', audit: 'Audit log',
+  approvals: 'Tool approvals', approvalpolicy: 'Tool approval policy',
+  account: 'Account', devices: 'Signed-in devices', instructions: 'Custom instructions', advisor: 'Advisor', roles: 'Roles', cloud: 'Cloud APIs', coding: 'Subscriptions', compact: 'Long chats', whatsapp: 'WhatsApp',
+  prompts: 'Prompts', presets: 'Presets', imports: 'Imports', sandbox: 'Your workspace', github: 'GitHub', privacy: 'Privacy', about: 'About',
+  users: 'Users', invite: 'Invite someone', automations: 'Automations for everyone', usage: 'Usage', groups: 'Groups', signin: 'Sign-in options', models: 'Models offered', audit: 'Audit log', feedback: 'Feedback',
 };
-const ADMIN = { users: 'users', invite: 'invites', usage: 'usage', groups: 'groups', signin: 'signin', audit: 'audit' };
+const ADMIN = { users: 'users', invite: 'invites', usage: 'usage', groups: 'groups', signin: 'signin', models: 'models', audit: 'audit', feedback: 'feedback', approvalpolicy: 'approvalpolicy' };
 
 export function renderSettings(container, options = {}) {
   const { onSignOut, onDeleted, onUserChanged, onLibraryChanged, googleAvailable } = options;
@@ -41,27 +47,37 @@ export function renderSettings(container, options = {}) {
     const admin = user?.role === 'admin';
     nav.replaceChildren(navList([
       { title: 'Assistant', items: [
+        { id: 'approvals', href: '#/settings/approvals', icon: 'lock', title: 'Tool approvals', subtitle: 'Manual or Auto' },
         { id: 'instructions', href: '#/settings/instructions', icon: 'notes', title: 'Custom instructions' },
         { id: 'advisor', href: '#/settings/advisor', icon: 'sparkles', title: 'Advisor', subtitle: 'A second opinion from another model' },
-        { id: 'coding', href: '#/settings/coding', icon: 'terminal', title: 'Claude Code and Codex' },
+        { id: 'roles', href: '#/settings/roles', icon: 'users', title: 'Roles', subtitle: 'Helpers you can call with @name' },
+        { id: 'cloud', href: '#/settings/cloud', icon: 'key', title: 'Cloud APIs', subtitle: 'Your own keys for OpenRouter, OpenAI and more' },
+        { id: 'coding', href: '#/settings/coding', icon: 'terminal', title: 'Subscriptions', subtitle: 'Use your Claude, Codex or Kimi plan' },
+        { id: 'compact', href: '#/settings/compact', icon: 'notes', title: 'Long chats', subtitle: 'When to summarise and what to keep' },
       ], footer: 'Instructions apply to every chat. Sign in to Claude or Codex so projects can use them.' },
       { title: 'Library', items: [
         { id: 'prompts', href: '#/settings/prompts', icon: 'list', title: 'Prompts', subtitle: 'Reusable messages, available with /' },
         { id: 'presets', href: '#/settings/presets', icon: 'sliders', title: 'Presets', subtitle: 'Starting points for new chats' },
+        { id: 'imports', href: '#/settings/imports', icon: 'upload', title: 'Imports', subtitle: 'Skills and MCP servers added from shared posts' },
       ] },
       { title: 'Account and security', items: [
         { id: 'account', href: '#/settings/account', icon: 'person', title: 'Account', subtitle: 'Name, sign-in and password' },
         { id: 'devices', href: '#/settings/devices', icon: 'devices', title: 'Signed-in devices' },
         { id: 'sandbox', href: '#/settings/sandbox', icon: 'shield', title: 'Your workspace', subtitle: 'The private computer Burrow works in' },
+        { id: 'github', href: '#/settings/github', icon: 'terminal', title: 'GitHub', subtitle: 'Accounts and repositories for coding' },
+        { id: 'whatsapp', href: '#/settings/whatsapp', icon: 'chats', title: 'WhatsApp', subtitle: 'Notifications and chats from your phone' },
       ] },
       admin ? { title: 'Admin', items: [
+        { id: 'approvalpolicy', href: '#/settings/approvalpolicy', icon: 'lock', title: 'Tool approval policy', subtitle: 'Manual / Auto for all users' },
         { id: 'users', href: '#/settings/users', icon: 'users', title: 'Users' },
         { id: 'invite', href: '#/settings/invite', icon: 'mail', title: 'Invite someone' },
         { id: 'automations', href: '#/settings/automations', icon: 'automations', title: 'Automations for everyone' },
         { id: 'usage', href: '#/settings/usage', icon: 'chart', title: 'Usage' },
         { id: 'groups', href: '#/settings/groups', icon: 'users', title: 'Groups' },
         { id: 'signin', href: '#/settings/signin', icon: 'lock', title: 'Sign-in options' },
+        { id: 'models', href: '#/settings/models', icon: 'sparkles', title: 'Models offered', subtitle: 'What the model picker shows' },
         { id: 'audit', href: '#/settings/audit', icon: 'list', title: 'Audit log' },
+        { id: 'feedback', href: '#/settings/feedback', icon: 'feedback', title: 'Feedback', subtitle: 'What people sent with the Feedback button' },
       ] } : null,
       { title: 'About', items: [
         { id: 'privacy', href: '#/settings/privacy', icon: 'lock', title: 'Privacy' },
@@ -114,16 +130,64 @@ export function renderSettings(container, options = {}) {
     frame.detailBody.replaceChildren(host);
     if (key === 'account') host.append(...accountSections());
     else if (key === 'devices') host.append(devicesSection());
+    else if (key === 'approvals') host.append(toolApprovalsSection());
+    else if (key === 'approvalpolicy') host.append(toolApprovalsSection(true));
     else if (key === 'instructions') host.append(instructionsSection());
     else if (key === 'advisor') host.append(advisorSection());
+    else if (key === 'roles') host.append(rolesSection());
+    else if (key === 'cloud') host.append(cloudApisSection());
     else if (key === 'coding') host.append(codingAgentsSection());
-    else if (key === 'prompts' || key === 'presets') openLibrary({ tab: key, container: host, onChanged: onLibraryChanged });
+    else if (key === 'compact') host.append(compactSection());
+    else if (key === 'prompts' || key === 'presets' || key === 'imports') openLibrary({ tab: key, container: host, onChanged: onLibraryChanged });
     else if (key === 'sandbox') host.append(sandboxSection(null));
+    else if (key === 'whatsapp') host.append(whatsappSection());
+    else if (key === 'github') host.append(githubSection());
     else if (key === 'privacy') host.append(privacyContent());
     else if (key === 'about') host.append(h('dl', { class: 'facts' }, h('dt', { text: 'Web app' }), h('dd', { class: 'mono', text: UI_VERSION }), h('dt', { text: 'Server' }), h('dd', { text: window.location.host })));
     else if (key === 'automations') renderAdminAutomations(host);
     else if (ADMIN[key]) openAdmin({ currentUser: user, container: host, section: ADMIN[key] });
     for (const section of host.querySelectorAll(':scope > .settings-section > h3:first-child')) if (section.textContent === TITLES[key]) section.remove();
+  }
+
+  /** Auto-compact: when a long chat is summarised, and whether details go to memory. */
+  function compactSection() {
+    const section = h('section', { class: 'settings-section' }, h('p', { class: 'muted', text: 'Loading…' }));
+    (async () => {
+      let s;
+      try { s = await request('/v1/learning/settings'); }
+      catch (error) { section.replaceChildren(h('p', { class: 'form-error', text: error.message || "Can't reach the server" })); return; }
+      const save = async (body, undo) => {
+        try { s = await request('/v1/learning/settings', { method: 'PATCH', body }); toast('Saved', 'info'); }
+        catch (error) { undo(); toast(error.message || "Can't reach the server"); }
+      };
+      const pct = (v) => `${Math.round(v * 100)}%`;
+      const select = h('select', { id: 'compact-at' },
+        h('option', { value: '', text: `Server default (${pct(s.compact_default ?? 0.5)})` }),
+        ...[0.5, 0.6, 0.7, 0.8, 0.9].map((v) => h('option', { value: String(v), text: pct(v) })));
+      const current = s.compact_at == null ? '' : String(s.compact_at);
+      if (current && ![...select.options].some((o) => o.value === current)) select.append(h('option', { value: current, text: pct(s.compact_at) }));
+      select.value = current;
+      let last = select.value;
+      select.addEventListener('change', () => {
+        const prev = last; last = select.value;
+        save({ compact_at: select.value === '' ? null : Number(select.value) }, () => { select.value = prev; last = prev; });
+      });
+      const keep = h('input', { type: 'checkbox', id: 'compact-memories' });
+      keep.checked = !!s.compact_memories;
+      keep.disabled = !s.memory_enabled;
+      keep.addEventListener('change', () => save({ compact_memories: keep.checked }, () => { keep.checked = !keep.checked; }));
+      section.replaceChildren(
+        h('p', { class: 'muted', text: 'When a chat gets long, Burrow summarises the earlier part into key points and carries on from the summary, so the model keeps working. Your messages stay in the chat; only what the model reads is shortened. This happens on its own.' }),
+        h('label', { class: 'field', for: 'compact-at' }, h('span', { text: 'Summarise when the chat fills' }), select,
+          h('span', { class: 'muted tiny', text: "Share of the model's context window. Lower keeps chats fast; higher keeps more of the conversation word for word." })),
+        h('label', { class: 'option-row' }, keep, h('div', {},
+          h('div', { text: 'Save details for later to memory' }),
+          h('div', { class: 'muted tiny', text: s.memory_enabled
+            ? "While summarising, Burrow keeps facts that don't matter to this chat but will later: decisions, names, numbers. In a project chat they go to that project's memory; otherwise to your memory. Find them under Memory."
+            : 'Turn on memory (Memory → Options) to use this.' }))),
+      );
+    })();
+    return section;
   }
 
   function accountSections() {

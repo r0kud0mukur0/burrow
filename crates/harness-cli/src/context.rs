@@ -72,21 +72,35 @@ pub enum Codebase {
     Integrations { project: Uuid },
 }
 
+/// A subscription ("claude", "codex", "kimi") or one of its named accounts ("claude.work").
+fn subscription_id(raw: &str) -> Result<String, String> {
+    let v = raw.trim().to_lowercase();
+    let (p, label) = v.split_once('.').map_or((v.as_str(), None), |(p, l)| (p, Some(l)));
+    if !["claude", "codex", "kimi"].contains(&p) {
+        return Err("use claude, codex or kimi, optionally with an account name: claude.work".into());
+    }
+    if let Some(l) = label {
+        let ok = l.len() <= 20 && l.starts_with(|c: char| c.is_ascii_lowercase()) && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !ok { return Err("account names are lowercase letters, numbers and _ (up to 20), like work".into()); }
+    }
+    Ok(v)
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Provider {
-    /// Sign-in status for Claude Code and Codex (or one of them).
+    /// Sign-in status for your subscriptions and their accounts (or one of them, like claude.work).
     Status {
-        #[arg(value_parser = ["claude", "codex"])]
+        #[arg(value_parser = subscription_id)]
         provider: Option<String>,
     },
     /// Start signing in. Prints the link to open and any code to enter.
     Login {
-        #[arg(value_parser = ["claude", "codex"])]
+        #[arg(value_parser = subscription_id)]
         provider: String,
     },
     /// Type a line (such as the code from the website) or press a key in the sign-in.
     Input {
-        #[arg(value_parser = ["claude", "codex"])]
+        #[arg(value_parser = subscription_id)]
         provider: String,
         #[arg(long, conflicts_with = "key", required_unless_present = "key")]
         text: Option<String>,
@@ -95,12 +109,29 @@ pub enum Provider {
     },
     /// Stop a sign-in in progress.
     Cancel {
-        #[arg(value_parser = ["claude", "codex"])]
+        #[arg(value_parser = subscription_id)]
         provider: String,
     },
     /// Sign out.
     Logout {
-        #[arg(value_parser = ["claude", "codex"])]
+        #[arg(value_parser = subscription_id)]
+        provider: String,
+    },
+    /// Add another account of a subscription (sign in to it next with `login claude.work`).
+    AddAccount {
+        #[arg(value_parser = ["claude", "codex", "kimi"])]
+        provider: String,
+        /// Short name: lowercase letters, numbers and _, like work.
+        label: String,
+    },
+    /// Sign a named account out and remove it, like claude.work.
+    RemoveAccount {
+        #[arg(value_parser = subscription_id)]
+        account: String,
+    },
+    /// Install a subscription's command-line tool into your workspace (Kimi).
+    Install {
+        #[arg(value_parser = ["kimi"])]
         provider: String,
     },
 }
@@ -224,19 +255,30 @@ pub async fn provider(c: &Client, cmd: Provider, json: bool) -> anyhow::Result<(
         }
         Provider::Cancel { provider } => c.delete(&format!("/v1/providers/{provider}/login"), None).await?,
         Provider::Logout { provider } => c.post(&format!("/v1/providers/{provider}/logout"), &json!({})).await?,
+        Provider::AddAccount { provider, label } => c.post(&format!("/v1/providers/{provider}/accounts"), &json!({"label": label.trim().to_lowercase()})).await?,
+        Provider::RemoveAccount { account } => {
+            if !account.contains('.') { anyhow::bail!("name the account to remove, like {account}.work; use `logout {account}` for the main account"); }
+            c.delete(&format!("/v1/providers/{account}"), None).await?
+        }
+        Provider::Install { provider } => c.post(&format!("/v1/providers/{provider}/install"), &json!({})).await?,
     };
+    if v["deleted"] == true {
+        return print(&v, json, |_| println!("Removed."));
+    }
     print(&v, json, |v| {
         let rows = v["data"].as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
         for p in rows {
-            let name = if p["provider"] == "codex" { "Codex" } else { "Claude Code" };
+            let base = p["name"].as_str().map(str::to_string).unwrap_or_else(|| match p["provider"].as_str() { Some("codex") => "Codex".into(), Some("kimi") => "Kimi".into(), _ => "Claude".into() });
+            let name = match p["account"].as_str() { Some(a) if a != "main" => format!("{base} · {a}"), _ => base };
             let state = if p["installed"] != true { "not installed" } else if p["signed_in"] == true { "signed in" } else { "not signed in" };
             println!("{name}: {state}{}", p["version"].as_str().map(|v| format!(" ({v})")).unwrap_or_default());
+            if p["installed"] != true && p["installable"] == true { println!("  Install it with: burrow provider install {}", p["provider"].as_str().unwrap_or("")); }
             if let Some(detail) = p["detail"].as_str().filter(|d| !d.is_empty()) { println!("  {}", crate::terminal::visible(detail)); }
             let login = &p["login"];
             if login["active"] == true {
                 for url in login["urls"].as_array().into_iter().flatten() { println!("  Open: {}", url.as_str().unwrap_or("")); }
                 if let Some(code) = login["code"].as_str() { println!("  Code: {code}"); }
-                println!("  Paste a code with: burrow provider input {} --text <code>", p["provider"].as_str().unwrap_or(""));
+                println!("  Paste a code with: burrow provider input {} --text <code>", p["id"].as_str().or(p["provider"].as_str()).unwrap_or(""));
             }
         }
     })

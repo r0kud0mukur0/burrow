@@ -411,6 +411,46 @@ pub async fn create_mcp(State(st): State<AppState>, u: AuthUser, Json(b): Json<N
     Ok((StatusCode::CREATED, Json(row.view(u.user.id, u.user.is_admin()))))
 }
 
+/// An MCP server the user approved from an import card (Share to Burrow).
+/// It is added for this account only, with tools off until the user turns it on.
+pub(crate) async fn insert_imported_mcp(tx: &mut db::Tx, owner: Uuid, s: &crate::learning::changes::McpSpec) -> anyhow::Result<Uuid> {
+    let name = s.name.trim();
+    if name.is_empty() || name.len() > 32 || !name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+        anyhow::bail!("names use lowercase letters, digits and _ (at most 32)");
+    }
+    let (url, command) = match s.transport.as_str() {
+        "http" => {
+            let parsed = url::Url::parse(s.url.as_deref().unwrap_or("")).map_err(|_| anyhow::anyhow!("not a valid URL"))?;
+            if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+                anyhow::bail!("MCP URLs must use https without credentials");
+            }
+            (Some(parsed.to_string()), None)
+        }
+        "stdio" => {
+            let c = s.command.as_deref().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(|| anyhow::anyhow!("command is required"))?;
+            if c.len() > 2000 || c.contains(['\n', '\r', '\0']) {
+                anyhow::bail!("the command must be one line");
+            }
+            (None, Some(c.to_string()))
+        }
+        _ => anyhow::bail!("transport must be http or stdio"),
+    };
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO mcp_servers (id, owner_id, name, transport, url, command, headers, enabled, trusted, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, false, false, $2)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(name)
+    .bind(&s.transport)
+    .bind(url)
+    .bind(command)
+    .execute(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
 async fn load_server(st: &AppState, u: &AuthUser, id: Uuid, write: bool) -> ApiResult<ServerRow> {
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     let row: Option<ServerRow> =

@@ -1,7 +1,7 @@
 // Per-chat folder, tags and share dialogs, plus the sidebar folder bar.
 
 import { request, getToken } from './api.js';
-import { h, toast, openModal, confirmDialog, copyText, formatDate } from './ui.js';
+import { h, toast, openModal, confirmDialog, copyText, formatDate, popoverMenu } from './ui.js';
 
 let dialogSeq = 0;
 
@@ -199,6 +199,7 @@ export function shareDialog(conversation) {
       body.replaceChildren(
         h('p', { class: 'muted', text: 'Anyone who can reach this Burrow site and has the link can read a snapshot of this chat. Later messages are not included unless you update the link.' }),
         h('div', { class: 'modal-actions' },
+          h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => modal.close() }),
           h('button', { class: 'btn primary', type: 'button', text: 'Create link', onclick: () => create() }),
         ),
       );
@@ -510,8 +511,10 @@ export class FolderBar {
     if (!ok) return;
     try {
       await request(`/v1/folders/${folder.id}`, { method: 'DELETE' });
-      if (this.selectedFolder === folder.id) this.selectedFolder = null;
+      const wasSelected = this.selectedFolder === folder.id;
+      if (wasSelected) this.selectedFolder = null;
       await this.load();
+      if (wasSelected) this.emit();
     } catch (error) {
       toast(errorText(error));
     }
@@ -519,21 +522,11 @@ export class FolderBar {
 
   openFolderMenu(anchor, folder) {
     this.closeMenu();
-    const menu = h('div', { class: 'folder-menu', role: 'menu' });
-    const rename = h('button', { type: 'button', role: 'menuitem', text: 'Rename' });
-    rename.addEventListener('click', () => {
-      this.closeMenu();
-      this.renameFolder(folder);
-    });
-    const remove = h('button', { type: 'button', role: 'menuitem', class: 'danger', text: 'Delete' });
-    remove.addEventListener('click', () => {
-      this.closeMenu();
-      this.deleteFolder(folder);
-    });
-    menu.append(rename, remove);
-    menu.anchor = anchor;
-    anchor.parentElement.append(menu);
-    this.menu = menu;
+    // Portalled to <body> so the scrolling folder strip can't clip it.
+    popoverMenu(anchor, [
+      { label: 'Rename', onclick: () => this.renameFolder(folder) },
+      { label: 'Delete', danger: true, onclick: () => this.deleteFolder(folder) },
+    ], { label: 'Folder options' });
   }
 
   closeMenu() {

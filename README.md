@@ -1,6 +1,8 @@
 # Burrow
 
-Burrow is a self-hosted, multi-user AI chat and agent platform written in Rust. One axum server uses Postgres row-level security to keep each user's data separate and connects to any OpenAI-compatible inference engine, including Ollama, llama.cpp server, vLLM, LM Studio, and hosted APIs. It includes a built-in web UI, a terminal client, and an iOS app available separately; the iOS source is not in this repository.
+Burrow is a self-hosted, multi-user AI chat and coding platform. Its backend, agent orchestration, terminal client and workspace service are written in **Rust**. The web interface uses HTML, CSS and JavaScript; the native iOS app uses Swift and SwiftUI and is distributed separately.
+
+Deploy Burrow with **Docker Compose and NVIDIA OpenShell**: Compose runs the API, PostgreSQL and the OpenShell gateway, while OpenShell creates an isolated coding workspace for each account. Proxmox and an Android VM are not required. Connect a configured cloud model or a separate OpenAI-compatible model service; Burrow does not install or run the inference engine itself.
 
 ## Features
 
@@ -12,7 +14,9 @@ Burrow is a self-hosted, multi-user AI chat and agent platform written in Rust. 
 - Meetings through a browser companion in the user's own Google Meet session, with notes and reviewed artifact proposals.
 - MCP connectors, tasks, skills, elicitation and bounded file transfer; bounded JavaScript CodeMode.
 - Opt-in advisor reviews, `/ship` PR preparation and monitoring, and owner-scoped activity with a monthly recap.
-- Optional per-user Proxmox LXC sandboxes for shell and file tools. [Chat workspace setup](docs/CHAT-WORKSPACE.md) covers terminals and the shared VM browser.
+- Persistent per-account OpenShell workspaces for shell, file, terminal and browser tools, with authenticated network access. The original Proxmox backend remains available for existing installations.
+- WhatsApp messaging through QR linking to an account registered on a physical phone, with encrypted session persistence; no redroid or Google Play login is needed.
+- In-chat questions and tool approvals, per-chat Auto/Manual selection where admin policy allows, and admin-managed automatic command rules.
 - A built-in web UI served by the Rust server. It uses a strict Content Security Policy and needs no build step.
 - An interactive terminal workspace: launch `burrow` to browse shared chats, projects, models, approvals and active runs. Explicit commands and JSON output remain available for scripts.
 - Private projects or connected repositories, with shared chats and an editable feature/file map that records evidence and known impact.
@@ -24,40 +28,49 @@ Burrow is a self-hosted, multi-user AI chat and agent platform written in Rust. 
 
 ## Quick start
 
-**You need a model server first.** Burrow does not run models itself. Point it at any OpenAI-compatible engine with streaming `/v1/chat/completions`, whose model supports **tool calls** and a context window of **at least 32k tokens**: for example [Ollama](https://ollama.com) (`ollama pull <model>`, then raise `OLLAMA_CONTEXT_LENGTH` to 32768), llama.cpp server (`--jinja -c 32768`) or vLLM on your own hardware, or a hosted API such as OpenRouter. [Choosing an engine](docs/SELF_HOSTING.md#choosing-an-engine) has the details.
+Use a dedicated **x86_64 Linux host** with Docker Engine, Docker Compose, **Landlock enabled**, at least **8 GB RAM** and **30 GB free storage**. Allow additional storage for repositories and build artifacts. A GPU is not required for Burrow; a separately hosted local model may need one.
 
-1. Clone the repository and enter its deployment directory:
+1. Clone the repository:
 
    ```sh
    git clone https://github.com/r0kud0mukur0/burrow.git
-   cd burrow/deploy
+   cd burrow
    ```
 
-2. Copy `.env.example` to `.env`:
+2. Install the Docker/OpenShell deployment:
 
    ```sh
-   cp .env.example .env
-   chmod 600 .env
+   sudo sh deploy/portable/install.sh
    ```
 
-   Then edit it: replace both `change-me` database passwords, set `ENGINE_BASE_URL` to your engine (the default is Ollama on the Docker host), and set `ENGINE_API_KEY` if the engine needs a key (leave it empty for a local engine without one). Optionally set `HARNESS_DEFAULT_MODEL` to one of the engine's model IDs.
+   The installer builds the images, generates database passwords, a sealing key and gateway certificates, and starts the services. Reruns preserve these settings and existing data.
 
-3. Build and start the services:
+3. Create the first admin; the command reads the password from stdin:
 
    ```sh
-   docker compose up -d
+   cd deploy/portable
+   sudo docker compose run --rm burrow create-admin --email you@example.com --name "Your name"
    ```
 
-4. Create the first admin. The command reads the password from stdin. You can instead set `HARNESS_ADMIN_PASSWORD` for the command's environment.
+4. Open `http://127.0.0.1:3100` on the host and sign in. For a remote host, use an SSH tunnel or an authenticated TLS reverse proxy. The default install binds the web service to loopback.
 
-   ```sh
-   docker compose exec harness harness create-admin --email you@example.com
-   ```
+5. Configure a cloud provider in Settings, or configure `ENGINE_BASE_URL` for a separate local model. Link WhatsApp from Settings by scanning the QR code with the registered phone.
 
-5. Open <http://localhost:3100> and sign in.
+See the [Docker/OpenShell guide](deploy/portable/README.md) for storage, network policy, backups and migration. The [existing Compose guide](docs/SELF_HOSTING.md) covers the original deployment without OpenShell.
+
+## Isolation and limits
+
+- Each account has its own persistent workspace. Projects within that account share it; project file scopes and authorized credential tools still apply.
+- Only the trusted OpenShell gateway has access to the host Docker socket. Coding workspaces and the API do not.
+- Workspace traffic uses Burrow's authenticated egress proxy and destination policy. Direct internet access is blocked.
+- Workspaces include Node/npm, Rust, Python, Git/GitHub CLI, Chromium and a private PostgreSQL 18 development database. Docker builds and Docker-specific tests require an authorized CI runner.
+- Chromium uses the outer OpenShell isolation because its nested Linux sandbox is unavailable there; browser processes share the account workspace's permissions.
+- Back up the database, sealing key, uploads, gateway state and workspace volumes together. The sealing key is required to decrypt saved credentials and WhatsApp sessions.
 
 ## Documentation
 
+- [Docker and NVIDIA OpenShell deployment](deploy/portable/README.md): installation, security, persistent storage, backups and migration.
+- [Deployment verification](deploy/portable/VERIFICATION.md): tested behavior and remaining limitations.
 - [User guide](docs/USER_GUIDE.md): using Burrow day to day on the web, iPhone and CLI.
 - [Self-hosting and configuration](docs/SELF_HOSTING.md): Docker Compose install, engines, configuration reference, backups.
 - [Deploying on Proxmox VE](docs/DEPLOY_PROXMOX.md): a step-by-step home-server install in a VM, with optional sandboxes.
@@ -75,11 +88,12 @@ Burrow is a self-hosted, multi-user AI chat and agent platform written in Rust. 
 
 - `crates/harness-server/` — Rust server, API, web host, and database migrations.
 - `crates/harness-cli/` — terminal client.
-- `crates/harness-provisioner/` — optional Proxmox sandbox provisioning.
+- `crates/harness-provisioner/` — workspace control transport and the original Proxmox provisioner; OpenShell lifecycle integration lives in the server.
 - `crates/sandboxd/` — agent that runs inside a sandbox.
 - `crates/harness-sandbox-proto/` — shared sandbox protocol types.
-- `web/` — dependency-free web UI.
-- `deploy/` — Docker Compose and Postgres initialization files.
+- `web/` — HTML, CSS and JavaScript UI served by the Rust server.
+- `deploy/portable/` — Docker Compose, pinned images, installer and OpenShell workspace policy.
+- `deploy/` — original deployment and Postgres initialization files.
 - `docs/` — deployment, client, API, and privacy documentation.
 
 ## Building from source
@@ -98,7 +112,7 @@ The only GitHub release so far (0.1.0, published under the earlier name "AI Harn
 
 ## Status
 
-The features above are implemented in this repository. Optional deployment pieces such as Proxmox sandboxes, APNs push, and Google Meet pairing need their own environment setup. The iOS source is distributed separately.
+The Docker/OpenShell deployment has passed 48 focused automated checks plus live workspace, browser, persistence and API restart checks. WhatsApp session reconnection was verified; a fresh end-to-end message/reply exchange was not part of that deployment check. See the [verification record](deploy/portable/VERIFICATION.md). Optional integrations such as APNs push and Google Meet pairing require their own setup. The iOS source is distributed separately.
 
 ## License
 

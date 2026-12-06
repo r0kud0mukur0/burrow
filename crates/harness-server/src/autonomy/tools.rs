@@ -238,13 +238,25 @@ struct Child {
 }
 
 async fn delegate(state: &AppState, spec: &RunSpec, parent: &Arc<RunState>, call_id: &str, a: &Value, cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<String> {
+    delegate_with_model(state, spec, parent, call_id, a, cancel, None).await
+}
+
+pub async fn delegate_with_model(state: &AppState, spec: &RunSpec, parent: &Arc<RunState>, call_id: &str, a: &Value, cancel: tokio_util::sync::CancellationToken, role: Option<(&str, &str)>) -> anyhow::Result<String> {
+    delegate_scoped(state,spec,parent,call_id,a,cancel,role,false).await
+}
+
+pub async fn delegate_scoped(state: &AppState, spec: &RunSpec, parent: &Arc<RunState>, call_id: &str, a: &Value, cancel: tokio_util::sync::CancellationToken, role: Option<(&str, &str)>, read_only: bool) -> anyhow::Result<String> {
+    anyhow::ensure!(spec.autonomy.may_delegate(), "subagents cannot delegate further");
     // Own admission through commit/spawn as well as completion. A parent stopping
     // during COMMIT must not strand committed run rows without workers.
     let owned = DelegateSpec {
         owner: spec.owner,
         run_id: spec.run_id,
         conversation_id: spec.conversation_id,
-        model: spec.model.clone(),
+        model: role.map(|r|r.0).unwrap_or(&spec.model).to_string(),
+        system: role.map(|r| format!("{SUBAGENT_PROMPT}\n\n{}", r.1)).unwrap_or_else(||SUBAGENT_PROMPT.into()),
+        require_success: role.is_some(),
+        read_only,
         tools: spec.tools,
         sandbox: spec.sandbox,
         project: spec.project.clone(),
@@ -262,10 +274,13 @@ async fn delegate(state: &AppState, spec: &RunSpec, parent: &Arc<RunState>, call
 }
 
 struct DelegateSpec {
+    read_only: bool,
     owner: Uuid,
     run_id: Uuid,
     conversation_id: Uuid,
     model: String,
+    system: String,
+    require_success: bool,
     tools: bool,
     sandbox: bool,
     project: Option<crate::projects::execution::Context>,
@@ -319,7 +334,7 @@ async fn delegate_inner(state: &AppState, spec: &DelegateSpec, parent: &Arc<RunS
             "subagent",
             &title,
             &spec.model,
-            Some(SUBAGENT_PROMPT),
+            Some(&spec.system),
             Some(spec.conversation_id),
         )
         .await?;
@@ -330,6 +345,9 @@ async fn delegate_inner(state: &AppState, spec: &DelegateSpec, parent: &Arc<RunS
             sqlx::query("UPDATE conversations SET project_id=$2 WHERE id=$1")
                 .bind(conv).bind(project.id).execute(&mut *tx).await?;
         }
+        // Children inherit the parent chat's explicit choice; admin enforcement remains live.
+        sqlx::query("UPDATE conversations SET tool_approval_mode=(SELECT tool_approval_mode FROM conversations WHERE id=$2) WHERE id=$1")
+            .bind(conv).bind(spec.conversation_id).execute(&mut *tx).await?;
         let prompt = if context.is_empty() {
             goal.clone()
         } else {
@@ -347,7 +365,7 @@ async fn delegate_inner(state: &AppState, spec: &DelegateSpec, parent: &Arc<RunS
             conversation_id: conv,
             assistant_message_id: asst,
             model: spec.model.clone(),
-            history: vec![ChatMessage::new("system", SUBAGENT_PROMPT), ChatMessage::new("user", prompt)],
+            history: vec![ChatMessage::new("system", &spec.system), ChatMessage::new("user", prompt)],
             branch_ids: vec![user_msg.id],
             needs_title: false,
             tools: spec.tools,
@@ -359,6 +377,7 @@ async fn delegate_inner(state: &AppState, spec: &DelegateSpec, parent: &Arc<RunS
             rag_scope: state.rag.as_ref().map(|_| Default::default()),
             autonomy: RunCtx {
                 kind: RunKind::Subagent,
+                read_only: spec.read_only,
                 background: lane,
                 budget,
                 parent_cancel: Some(cancel.clone()),
@@ -420,6 +439,9 @@ async fn delegate_inner(state: &AppState, spec: &DelegateSpec, parent: &Arc<RunS
     for (i, result) in results.into_iter().enumerate() {
         let (c, o) = result?;
         let body: String = o.content.trim().chars().take(6000).collect();
+        if spec.require_success && o.status != "done" {
+            bail!("Subagent {}: {}. Partial work may exist; inspect before retrying. {}", o.status, o.error.as_deref().unwrap_or("no completed answer"), body);
+        }
         let status = match (o.status, &o.error) {
             ("done", _) => "done".to_string(),
             (s, Some(e)) => format!("{s}: {e}"),

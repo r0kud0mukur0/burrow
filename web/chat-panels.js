@@ -1,5 +1,5 @@
 import { request, getToken } from './api.js';
-import { h, openModal, toast, segmented, iconButton, popoverMenu, icon } from './ui.js';
+import { h, openModal, toast, segmented, iconButton, popoverMenu, icon, featureOff } from './ui.js';
 import { openCaptures } from './lifeos.js';
 import { openShip } from './ship.js';
 import { renderScopedArtifacts, renderContextKnowledge } from './context.js';
@@ -31,7 +31,7 @@ export class ChatPanels {
     this.segments.addEventListener('click',event=>{const b=event.target.closest('.segment');if(b&&b.dataset.value===this.activeType&&!this.panel.hidden&&event.detail!==-1){event.stopImmediatePropagation();this.close();}},true);
     // On a narrow chat column every panel is listed under this one button.
     this.moreButton=iconButton('more','Chat tools',()=>{
-      const compact=this.main.classList.contains('compact-workspace')||window.matchMedia('(max-width: 799px)').matches;
+      const compact=this.main.classList.contains('compact-workspace')||window.matchMedia('(width < 800px)').matches;
       const segments=compact?SEGMENTS.map(s=>({label:s.label,icon:s.icon,disabled:this.segments.buttons.find(b=>b.dataset.value===s.value)?.disabled,onclick:()=>this.open(s.value)})).concat({separator:true}):[];
       popoverMenu(this.moreButton,[...segments,...MORE.map(([type,label,name])=>({label,icon:name,onclick:()=>this.open(type)}))],{label:'Chat tools'});
     },{'aria-haspopup':'menu','aria-expanded':'false'});
@@ -55,7 +55,15 @@ export class ChatPanels {
       b.title=b.disabled?(!this.id?`${TITLES[b.dataset.value]} · send a message first`:'Only the chat owner can change knowledge'):TITLES[b.dataset.value];
     }
   }
-  setConversation(id) { if(this.id===id){this.syncAvailability();return;} this.close();this.id=id;this.syncAvailability(); }
+  setConversation(id) {
+    if(this.id===id){this.syncAvailability();return;}
+    // A new chat gets its id when the first message is sent. Panels that do not
+    // belong to a chat (Browser, Quick notes) stay open so a typed address or a
+    // loaded preview is not wiped. (The project browser button keeps the state it
+    // was built with; reopening the panel enables it for the new chat.)
+    if(!this.id&&id&&!this.panel.hidden&&['browser','notes'].includes(this.activeType)){this.id=id;this.syncAvailability();return;}
+    this.close();this.id=id;this.syncAvailability();
+  }
   close() { this.activeType=null; this.version++;this.cleanup?.();this.cleanup=null;this.panel.hidden=true;this.main.classList.remove('has-workspace-panel');this.body.replaceChildren();this.segments.set(null); }
   async open(type) {
     if(type==='side')return this.sideChat();
@@ -74,6 +82,9 @@ export class ChatPanels {
       if(type==='browser') { this.browser(api,alive);return; }
       if(type==='tasks') return await this.tasks(controller,alive);
       if(!this.id)throw Error('Send a message first. This panel shows what belongs to the chat.');
+      // Workspace panels only work in project chats; say so instead of offering dead buttons.
+      const chatInfo=this.chat.conversation;
+      if(['files','changes','terminal'].includes(type)&&chatInfo?.id===this.id&&!chatInfo.project_id){this.body.replaceChildren(h('p',{class:'muted',text:'Files, changes and the terminal work in project chats. Start a chat inside a project to use them.'}));return;}
       if(type==='artifacts') { renderScopedArtifacts(this.body,{conversationId:conversation},{onOpenArtifact:id=>this.onOpenArtifact?.(id,{fromChat:conversation})}); return; }
       if(type==='knowledge') { renderContextKnowledge(this.body,{conversationId:conversation}); return; }
       if(type==='files')await this.files(api,alive);
@@ -82,14 +93,23 @@ export class ChatPanels {
         this.body.replaceChildren(h('p',{class:'muted small',text:'Current project working tree, including changes made by other chats.'}),h('button',{class:'btn',text:'Publish changes',onclick:()=>openShip({conversationId:conversation})}),h('pre',{class:'workspace-code',text:result.output||result.error||'No changes.'}));
       }
       if(type==='terminal')await this.terminal(api,alive,controller,conversation);
-    }catch(error){if(alive()&&error.name!=='AbortError')this.body.replaceChildren(h('p',{role:'alert',text:error.message}),h('button',{class:'btn',text:'Try again',onclick:()=>{this.activeType=null;this.open(type);}}));}
+    }catch(error){
+      if(!alive()||error.name==='AbortError')return;
+      // A switched-off feature or a non-project chat won't change on retry.
+      if(featureOff(error))this.body.replaceChildren(h('p',{class:'muted',text:'Not available on this server.'}));
+      else if(error.status===409)this.body.replaceChildren(h('p',{class:'muted',text:error.message}));
+      else this.body.replaceChildren(h('p',{role:'alert',text:error.message}),h('button',{class:'btn',text:'Try again',onclick:()=>{this.activeType=null;this.open(type);}}));
+    }
   }
   async tasks(controller,alive) {
     if(!this.id){this.body.replaceChildren(h('p',{class:'muted',text:'No background tasks in this chat.'}));return;}
     const result=await request('/v1/runs',{signal:controller.signal});if(!alive())return;
     const runs=(result.data||[]).filter(run=>run.conversation_id===this.id);
     this.body.replaceChildren(...runs.map(run=>h('div',{class:'workspace-task'},h('span',{text:run.title||'Active reply'}),h('button',{class:'btn',text:'Stop',onclick:async()=>{try{await request(`/v1/runs/${run.run_id}/cancel`,{method:'POST'});if(alive()){this.activeType=null;this.open('tasks');}}catch(e){toast(e.message);}}}))));
-    for(const task of this.chat.subagents.values())this.body.append(h('pre',{class:'workspace-code',text:JSON.stringify(task,null,2)}));
+    const statusText={running:'Running',done:'Done',failed:'Failed',error:'Failed',cancelled:'Stopped'};
+    for(const sub of [...this.chat.subagents.values()].flat())this.body.append(h('div',{class:'workspace-task'},
+      h('span',{},h('strong',{text:sub.goal||'Subagent'}),h('span',{class:'muted small',text:` · ${statusText[sub.status]||sub.status||'Unknown'}`}),sub.preview?h('span',{class:'muted small subagent-preview',text:sub.preview}):null),
+      sub.conversation_id?h('button',{class:'btn',text:'Open',onclick:()=>this.chat.openConversation(sub.conversation_id)}):null));
     if(!this.body.children.length)this.body.append(h('p',{class:'muted',text:'No background tasks in this chat.'}));
     this.body.append(h('button',{class:'btn',text:'Refresh',onclick:()=>{this.activeType=null;this.open('tasks');}}));
   }
@@ -125,18 +145,21 @@ export class ChatPanels {
     const image=h('img',{class:'vm-browser-screen',alt:'Live project browser',tabindex:0});
     const address=h('input',{type:'url','aria-label':'VM browser address',placeholder:'https://example.com'});
     const text=h('input',{'aria-label':'Text to type in VM browser',placeholder:'Type in the selected field'});
+    // Snapshots refresh the address every 1.5 s. Once the user edits it, keep
+    // their text (even after focus moves to Go) until they submit or clear it.
+    let addressEdited=false;address.addEventListener('input',()=>{addressEdited=address.value!=='';});
     const action=async(body)=>{
       if(busy||stopped||!alive())return;busy=true;
       try{const result=await api('browser',{method:'POST',body:{...body,image:true}});if(!alive())return;
         if(result.closed){stopped=true;image.removeAttribute('src');status.textContent='Browser closed';return;}
         if(result.image)image.src='data:image/jpeg;base64,'+result.image;
-        if(document.activeElement!==address)address.value=result.url||'';
+        if(document.activeElement!==address&&!addressEdited)address.value=result.url||'';
         status.textContent=result.title||result.url||'VM browser';
       }catch(e){if(alive()){status.textContent=e.message;stopped=true;retry.hidden=false;}}finally{busy=false;}
     };
     const retry=h('button',{class:'btn',text:'Reconnect',hidden:true,onclick:()=>{stopped=false;retry.hidden=true;poll();}});
     const navigate=h('form',{class:'preview-address'},address,h('button',{class:'btn',type:'submit',text:'Go'}));
-    navigate.onsubmit=e=>{e.preventDefault();action({action:'navigate',url:address.value});};
+    navigate.onsubmit=e=>{e.preventDefault();addressEdited=false;action({action:'navigate',url:address.value});};
     const typing=h('form',{class:'preview-address'},text,h('button',{class:'btn',type:'submit',text:'Type'}));
     typing.onsubmit=e=>{e.preventDefault();action({action:'type',text:text.value});};
     image.addEventListener('click',e=>{const box=image.getBoundingClientRect();action({action:'click',x:(e.clientX-box.left)*1280/box.width,y:(e.clientY-box.top)*800/box.height});});
@@ -155,7 +178,7 @@ export class ChatPanels {
       h('button',{class:'btn',text:provider==='claude'?'Claude Code':'Codex',onclick:()=>connect(`/usr/local/bin/harness-provider ${provider} open\n`)}),
       h('button',{class:'btn',text:`Sign in to ${provider==='claude'?'Claude':'Codex'}`,onclick:()=>connect(`/usr/local/bin/harness-provider ${provider} login\n`)})
     ]);
-    this.body.replaceChildren(h('p',{class:'muted small',text:'An interactive shell in this project’s VM workspace. Closing the panel keeps it running; End terminal stops it. Idle terminals close after 30 minutes.'}),start,h('div',{class:'preview-address'},...providerButtons),h('p',{class:'muted small',text:'Provider buttons open the official CLI in a separate persistent session. Complete its sign-in link yourself. Provider conversations remain in that CLI.'}));
+    this.body.replaceChildren(h('p',{class:'muted small',text:'An interactive shell in this project’s VM workspace. Closing the panel keeps it running; End terminal stops it. Idle terminals close after 30 minutes.'}),start,h('div',{class:'terminal-providers'},...providerButtons),h('p',{class:'muted small',text:'Provider buttons open the official CLI in a separate persistent session. Complete its sign-in link yourself. Provider conversations remain in that CLI.'}));
     start.onclick=()=>connect();
     const connect=async(command)=>{
       start.disabled=true;providerButtons.forEach(b=>b.disabled=true);

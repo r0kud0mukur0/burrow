@@ -26,12 +26,45 @@ pub enum Change {
     /// Create or update a skill so it matches `snapshot`. `action` is the ledger verb.
     SkillUpsert { action: String, snapshot: skills::Snapshot, #[serde(default)] files: Vec<(String, String)> },
     SkillDelete { name: String },
+    /// A skill imported from a shared post (Share to Burrow): created as a new
+    /// skill, optionally limited to some projects.
+    SkillImport {
+        snapshot: skills::Snapshot,
+        #[serde(default)]
+        files: Vec<(String, String)>,
+        #[serde(default)]
+        scope: Option<crate::integration_scopes::Scope>,
+        source_url: String,
+    },
+    /// An MCP server or hosted connector imported from a shared post. It is
+    /// added with its tools switched off until the user turns it on.
+    McpAdd {
+        server: McpSpec,
+        #[serde(default)]
+        scope: Option<crate::integration_scopes::Scope>,
+        source_url: String,
+    },
+}
+
+/// What an imported MCP server runs or connects to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpSpec {
+    pub name: String,
+    /// http | stdio
+    pub transport: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub description: String,
 }
 
 impl Change {
     pub fn kind(&self) -> &'static str {
         match self {
             Change::MemoryAdd { .. } | Change::MemoryReplace { .. } | Change::MemoryRemove { .. } => "memory",
+            Change::McpAdd { .. } => "mcp",
             _ => "skill",
         }
     }
@@ -43,6 +76,8 @@ impl Change {
             Change::MemoryRemove { .. } => "remove".into(),
             Change::SkillUpsert { action, .. } => action.clone(),
             Change::SkillDelete { .. } => "delete".into(),
+            Change::SkillImport { .. } => "import".into(),
+            Change::McpAdd { .. } => "add".into(),
         }
     }
 
@@ -62,6 +97,8 @@ impl Change {
                 _ => format!("Improved skill “{}”", snapshot.name),
             },
             Change::SkillDelete { name } => format!("Deleted skill “{name}”"),
+            Change::SkillImport { snapshot, .. } => format!("Imported skill “{}”: {}", snapshot.name, clip(&snapshot.description)),
+            Change::McpAdd { server, .. } => format!("New MCP server “{}”: {}", server.name, clip(&server.description)),
         }
     }
 
@@ -71,7 +108,10 @@ impl Change {
             Change::MemoryAdd { content, .. } => content.clone(),
             Change::MemoryReplace { new, .. } => new.clone(),
             Change::MemoryRemove { .. } | Change::SkillDelete { .. } => String::new(),
-            Change::SkillUpsert { snapshot, files, .. } => {
+            Change::McpAdd { server, .. } => {
+                format!("{}\n{}\n{}", server.description, server.command.as_deref().unwrap_or(""), server.url.as_deref().unwrap_or(""))
+            }
+            Change::SkillUpsert { snapshot, files, .. } | Change::SkillImport { snapshot, files, .. } => {
                 let mut t = format!("{}\n{}\n{}", snapshot.description, snapshot.triggers.join(" "), snapshot.body);
                 for (_, c) in files {
                     t.push('\n');
@@ -84,7 +124,7 @@ impl Change {
 
     fn skill_name(&self) -> Option<String> {
         match self {
-            Change::SkillUpsert { snapshot, .. } => Some(snapshot.name.clone()),
+            Change::SkillUpsert { snapshot, .. } | Change::SkillImport { snapshot, .. } => Some(snapshot.name.clone()),
             Change::SkillDelete { name } => Some(name.clone()),
             _ => None,
         }
@@ -229,8 +269,17 @@ pub async fn check_guards(tx: &mut Tx, change: &Change, src: &Source) -> anyhow:
             if s.pinned && !by_user && matches!(change, Change::SkillDelete { .. }) {
                 anyhow::bail!("skill “{name}” is pinned and cannot be deleted");
             }
+            if matches!(change, Change::SkillImport { .. }) {
+                anyhow::bail!("you already have a skill named “{name}”");
+            }
         } else if matches!(change, Change::SkillDelete { .. }) {
             anyhow::bail!("there is no skill named “{name}”");
+        }
+    }
+    if let Change::McpAdd { server, .. } = change {
+        let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE name = $1)").bind(&server.name).fetch_one(&mut **tx).await?;
+        if taken {
+            anyhow::bail!("you already have an MCP server named “{}”", server.name);
         }
     }
     Ok(())
@@ -250,6 +299,7 @@ async fn execute(tx: &mut Tx, owner: Uuid, change: &Change, src: &Source, card_i
         run_id: src.run_id,
         capture_id: src.capture_id,
         feedback_id: src.feedback_id,
+        project_id: None,
         tainted: src.tainted,
         taint_reasons: src.taint_reasons.clone(),
     };
@@ -307,7 +357,50 @@ async fn execute(tx: &mut Tx, owner: Uuid, change: &Change, src: &Source, card_i
             let lid = skills::delete(tx, owner, &s, &skill_actor(src, card_id)).await?;
             Applied { undo: json!({ "op": "rollback", "ledger_id": lid }), memory_id: None, ledger_id: Some(lid) }
         }
+        Change::SkillImport { snapshot, files, scope, .. } => {
+            let mut snap = snapshot.clone();
+            for (path, content) in files {
+                let h = skills::put_blob(tx, owner, content).await?;
+                snap.files.insert(path.clone(), h);
+            }
+            let (s, lid) = skills::apply_snapshot(tx, owner, &snap, &skill_actor(src, card_id), "create", "import", src.tainted, src.conversation_id).await?;
+            if let Some(scope) = scope {
+                put_scope(tx, owner, "skill", s.id, scope).await?;
+            }
+            Applied { undo: json!({ "op": "rollback", "ledger_id": lid }), memory_id: None, ledger_id: Some(lid) }
+        }
+        Change::McpAdd { server, scope, .. } => {
+            let id = crate::api::sandbox::insert_imported_mcp(tx, owner, server).await?;
+            if let Some(scope) = scope {
+                put_scope(tx, owner, "mcp", id, scope).await?;
+            }
+            Applied { undo: json!({ "op": "delete_mcp", "id": id }), memory_id: None, ledger_id: None }
+        }
     })
+}
+
+async fn put_scope(tx: &mut Tx, owner: Uuid, kind: &str, id: Uuid, scope: &crate::integration_scopes::Scope) -> anyhow::Result<()> {
+    if !scope.all_projects && (scope.project_ids.is_empty() || scope.project_ids.len() > 200) {
+        anyhow::bail!("choose all projects, or between 1 and 200 projects");
+    }
+    for p in &scope.project_ids {
+        let ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = $1 AND NOT archived)").bind(p).fetch_one(&mut **tx).await?;
+        if !ok {
+            anyhow::bail!("that project is no longer available");
+        }
+    }
+    sqlx::query(
+        "INSERT INTO integration_scopes (owner_id, kind, resource_id, all_projects, project_ids) VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (owner_id, kind, resource_id) DO UPDATE SET all_projects = EXCLUDED.all_projects, project_ids = EXCLUDED.project_ids",
+    )
+    .bind(owner)
+    .bind(kind)
+    .bind(id)
+    .bind(scope.all_projects)
+    .bind(&scope.project_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 impl Source {
@@ -472,6 +565,11 @@ pub async fn undo(tx: &mut Tx, owner: Uuid, id: Uuid) -> anyhow::Result<Card> {
         }
         "rollback" => {
             skills::rollback(tx, owner, uid("ledger_id")?, &skills::Actor { kind: "user", evidence: json!({ "undo_card": id }) }).await?;
+        }
+        "delete_mcp" => {
+            let sid = uid("id")?;
+            sqlx::query("DELETE FROM integration_scopes WHERE kind = 'mcp' AND resource_id = $1").bind(sid).execute(&mut **tx).await?;
+            sqlx::query("DELETE FROM mcp_servers WHERE id = $1 AND owner_id IS NOT NULL").bind(sid).execute(&mut **tx).await?;
         }
         other => anyhow::bail!("cannot undo {other:?}"),
     }

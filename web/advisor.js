@@ -1,11 +1,29 @@
-// Advisor: opt-in second opinion from a user-chosen model, shown with its
-// attribution. Settings section plus the advice card rendered under a message.
+// Advisor: opt-in second opinion from up to three user-chosen advisors, tried in
+// order, each answer shown with its attribution. Settings section plus the
+// advice card rendered under a message.
 import { request } from './api.js';
 import { h, toast, formatDate } from './ui.js';
 
 function section(title) { return h('section', { class: 'settings-section' }, h('h3', { text: title })); }
 
-/** The Advisor settings section (opt-in toggle, model choice, bounds). */
+// Once we know the advisor is off, "Ask advisor" is no longer offered under replies.
+let knownOff = false;
+export const advisorKnownOff = () => knownOff;
+const isAdvisorOff = (error) => /advisor is off/i.test(error?.message || '');
+
+/** Friendly name for an advisor id: an account (claude, codex[:model]) or an engine model. */
+const AGENT_NAMES = { claude: 'Claude', codex: 'Codex' };
+let modelNames = new Map();
+export function advisorLabel(id) {
+  if (!id) return 'unknown model';
+  const [provider, model] = String(id).split(':');
+  if (AGENT_NAMES[provider]) return model ? `${AGENT_NAMES[provider]} (your account, ${model})` : `${AGENT_NAMES[provider]} (your account)`;
+  return modelNames.get(id) || id;
+}
+
+const SLOT_LABELS = ['First choice', 'If that fails', 'If both fail'];
+
+/** The Advisor settings section (opt-in toggle, up to three advisors in order, bounds). */
 export function advisorSection() {
   const node = section('Advisor');
   const placeholder = h('p', { class: 'muted small', text: 'Loading…' });
@@ -19,50 +37,87 @@ export function advisorSection() {
       placeholder.replaceWith(h('p', { class: 'muted small', text: error.message || "Can't reach the server" }));
       return;
     }
+    try {
+      const all = await request('/v1/models', { query: { all: 1 } });
+      modelNames = new Map((all?.data || []).filter((m) => m.id && m.name).map((m) => [m.id, m.name]));
+    } catch { /* ids still work as labels */ }
     const ids = Array.isArray(models?.data) ? models.data : [];
+    const agents = Array.isArray(models?.agents) ? models.agents : [];
+    const chosen = Array.isArray(settings?.models) && settings.models.length ? settings.models : (settings?.model ? [settings.model] : []);
+    const choices = [...agents.map((a) => a.id), ...ids];
+    knownOff = !settings?.enabled;
     const enabled = h('input', { type: 'checkbox' });
     enabled.checked = !!settings?.enabled;
-    const select = h('select', { 'aria-label': 'Advisor model' });
-    select.append(h('option', { value: '', text: ids.length ? 'Choose a model' : 'No models discovered' }));
-    for (const id of ids) select.append(h('option', { value: id, text: id }));
-    select.value = settings?.model || '';
+    const selects = SLOT_LABELS.map((label, i) => {
+      const select = h('select', { 'aria-label': `Advisor: ${label.toLowerCase()}` });
+      select.append(h('option', { value: '', text: i === 0 ? (choices.length ? 'Choose an advisor' : 'No advisors available') : 'None' }));
+      if (agents.length) {
+        const group = h('optgroup', { label: 'Your signed-in accounts' });
+        for (const a of agents) group.append(h('option', { value: a.id, text: advisorLabel(a.id) }));
+        select.append(group);
+      }
+      if (ids.length) {
+        const group = h('optgroup', { label: 'Models on this server' });
+        for (const id of ids) group.append(h('option', { value: id, text: advisorLabel(id) }));
+        select.append(group);
+      }
+      // A saved advisor that is not offered right now (engine down, no workspace) stays visible.
+      const saved = chosen[i];
+      if (saved && !choices.includes(saved)) select.append(h('option', { value: saved, text: `${advisorLabel(saved)} (not available now)` }));
+      select.value = saved || '';
+      return select;
+    });
+    const fields = selects.map((select, i) => h('label', { class: 'field' }, h('span', { text: SLOT_LABELS[i] }), select));
     const tokens = h('input', { type: 'number', min: '256', max: '8192', step: '256', 'aria-label': 'Maximum tokens per review' });
     tokens.value = String(settings?.max_tokens ?? 2048);
     const save = h('button', { class: 'btn', type: 'button', text: 'Save' });
     const status = h('p', { class: 'muted small', role: 'status' });
     const options = h('div', {},
-      h('label', { class: 'field' }, h('span', { text: 'Advisor model' }), select),
+      ...fields,
+      h('p', { class: 'muted small', text: 'Burrow asks your first choice. If it fails, it asks the next one. Each review shows who answered and who failed. Claude and Codex use your own signed-in account and count against its usage.' }),
+      models?.engine_error ? h('p', { class: 'muted small', text: "This server's own models aren't answering right now, so only your accounts are listed." }) : null,
       h('details', {}, h('summary', { text: 'Advanced: review length' }), h('label', { class: 'field' }, h('span', { text: 'Maximum tokens per review' }), tokens)),
     );
     const form = h('div', {},
-      h('p', { class: 'muted', text: 'Get a second opinion on a reply from another model you choose. You decide whether to use its advice; it does not change your work or memory.' }),
+      h('p', { class: 'muted', text: 'Get a second opinion on a reply from an advisor you choose. You decide whether to use its advice; it does not change your work or memory.' }),
       h('div', { class: 'settings-row' }, h('label', { class: 'toggle' }, enabled, 'Enable second opinions')),
       options,
       h('div', { class: 'settings-row' }, save),
       status,
     );
+    const picked = () => {
+      const out = [];
+      for (const s of selects) {
+        if (!s.value) break;
+        if (!out.includes(s.value)) out.push(s.value);
+      }
+      return out;
+    };
     const sync = () => {
       options.hidden = !enabled.checked;
-      select.disabled = tokens.disabled = !enabled.checked;
-      save.disabled = enabled.checked && !ids.length;
-      if (enabled.checked && !ids.length) status.textContent = 'No models are available. You can turn this off or try Settings again after reconnecting.';
+      for (const s of selects) s.disabled = !enabled.checked;
+      tokens.disabled = !enabled.checked;
+      // A backup slot opens once the slot before it is set.
+      fields.forEach((f, i) => { if (i > 0) f.hidden = !selects[i - 1].value; });
+      const none = !choices.length && !chosen.length;
+      save.disabled = enabled.checked && none;
+      if (enabled.checked && none) status.textContent = 'No advisors are available. You can turn this off or try Settings again after reconnecting.';
     };
     enabled.addEventListener('change', sync);
+    selects.forEach((s) => s.addEventListener('change', sync));
     placeholder.replaceWith(form);
     sync();
     save.addEventListener('click', async () => {
-      if (enabled.checked && (!select.value || !tokens.reportValidity())) { status.textContent = 'Choose a model and a valid review length.'; return; }
+      const list = picked();
+      if (enabled.checked && (!list.length || !tokens.reportValidity())) { status.textContent = 'Choose at least one advisor and a valid review length.'; return; }
       save.disabled = true;
       status.textContent = '';
       try {
-        const body = {
-          enabled: enabled.checked,
-          model: select.value || null,
-          max_tokens: Number(tokens.value) || undefined,
-        };
+        const body = { enabled: enabled.checked, models: list, max_tokens: Number(tokens.value) || undefined };
         await request('/v1/advisor/settings', { method: 'PATCH', body });
+        knownOff = !enabled.checked || !list.length;
         status.textContent = enabled.checked
-          ? (select.value ? `Advisor on · ${select.value}` : 'Advisor is on, but no model is chosen yet.')
+          ? (list.length ? `Advisor on · ${list.map(advisorLabel).join(' → ')}` : 'Advisor is on, but no advisor is chosen yet.')
           : 'Advisor off.';
         toast('Advisor settings saved', 'info');
       } catch (error) {
@@ -96,19 +151,23 @@ async function recentReviews() {
   return wrap;
 }
 
-/** One advice card: labeled opinion, model attribution, reviewed revision. */
+/** One advice card: labeled opinion, who answered (and who failed first), reviewed revision. */
 export function adviceCard(review) {
   const ok = review.status === 'done';
   const node = h('div', { class: `learned-card advisor-card ${ok ? '' : 'status-rejected'}`, dataset: { reviewId: review.id } });
   const reviewed = review.reviewed || {};
   node.append(h('div', { class: 'learned-head' },
-    h('span', { class: 'learned-kind', text: `Advisor · ${review.model || 'unknown model'}` }),
+    h('span', { class: 'learned-kind', text: `Advisor · ${advisorLabel(review.model)}` }),
     h('span', { class: `chip ${ok ? '' : 'chip-rejected'}`, text: ok ? 'Opinion' : 'Failed' }),
   ));
   if (ok) {
     node.append(h('div', { class: 'learned-summary', text: review.advice || '' }));
   } else {
     node.append(h('div', { class: 'learned-summary', text: review.error || 'The review failed.' }));
+  }
+  const failed = (Array.isArray(review.attempts) ? review.attempts : []).filter((a) => !a.ok);
+  if (ok && failed.length) {
+    node.append(h('div', { class: 'learned-why muted small', text: `Answered after ${failed.map((a) => `${advisorLabel(a.model)} failed (${a.error || 'no answer'})`).join('; ')}.` }));
   }
   const refs = [
     reviewed.message_id ? `message ${String(reviewed.message_id).slice(0, 8)}…` : null,
@@ -137,7 +196,11 @@ export async function askAdvisor(message, messageEl) {
     pending.replaceWith(adviceCard(review));
   } catch (error) {
     pending.remove();
-    toast(error.message || "Can't reach the server");
+    if (isAdvisorOff(error)) {
+      knownOff = true;
+      document.querySelectorAll('[data-action="advisor"]').forEach((b) => b.remove());
+      toast('Second opinions are turned off. You can turn them on in Settings › Advisor.', 'info');
+    } else toast(error.message || "Can't reach the server");
   } finally {
     actions.forEach((b) => { b.disabled = false; });
   }

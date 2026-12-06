@@ -60,6 +60,11 @@ pub(crate) struct ToolScope {
     pub cleanup: Arc<Cleanup>,
 }
 tokio::task_local! { pub(crate) static TOOL_SCOPE: ToolScope; }
+tokio::task_local! { pub(crate) static POLICY_AUTHORIZED: (Uuid, Uuid); }
+
+pub fn policy_authorized(owner: Uuid, run: Uuid) -> bool {
+    POLICY_AUTHORIZED.try_with(|scope| *scope == (owner, run)).unwrap_or(false)
+}
 
 /// How long a question waits before it counts as denied.
 pub const EXPIRES_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -97,11 +102,12 @@ pub struct Decision {
     /// Device label of whoever answered.
     pub by: Option<String>,
     pub reason: Option<String>,
+    pub answer: Option<String>,
 }
 
 impl Decision {
     fn closed(outcome: &'static str) -> Self {
-        Self { approved: false, always: None, outcome, by: None, reason: None }
+        Self { approved: false, always: None, outcome, by: None, reason: None, answer: None }
     }
 }
 
@@ -125,6 +131,7 @@ pub struct Approvals {
 pub enum AnswerError {
     NotFound,
     BadScope,
+    BadAnswer,
 }
 
 impl Approvals {
@@ -147,6 +154,17 @@ impl Approvals {
         let mut p = self.pending.lock().unwrap();
         match p.get(&id) {
             Some(x) if x.owner == owner && x.run_id == run_id => {
+                let question = x.info["tool"] == crate::user_questions::TOOL;
+                if question {
+                    let valid = match d.outcome {
+                        "answered" => d.answer.as_ref().is_some_and(|a| !a.trim().is_empty() && a.chars().count() <= crate::user_questions::MAX_ANSWER),
+                        "skipped" => d.answer.is_none(),
+                        _ => false,
+                    };
+                    if !valid || d.approved || d.always.is_some() { return Err(AnswerError::BadAnswer); }
+                } else if d.answer.is_some() || matches!(d.outcome, "answered" | "skipped") {
+                    return Err(AnswerError::BadAnswer);
+                }
                 if let Some(s) = &d.always {
                     if !x.always_scopes.contains(&s.as_str()) {
                         return Err(AnswerError::BadScope);
@@ -176,6 +194,13 @@ impl Approvals {
 /// audit row closed. The wrapper's drop guard cancels the worker's caller token;
 /// dropping the `JoinHandle` detaches the worker so it can finish its cleanup.
 pub async fn request(st: &AppState, run: &Arc<RunState>, owner: Uuid, run_id: Uuid, req: Request) -> Decision {
+    if req.tool != crate::user_questions::TOOL && policy_authorized(owner, run_id) {
+        return Decision { approved:true,always:None,outcome:"approved",by:Some("Tool policy".into()),reason:None,answer:None };
+    }
+    request_required(st, run, owner, run_id, req).await
+}
+
+pub async fn request_required(st: &AppState, run: &Arc<RunState>, owner: Uuid, run_id: Uuid, req: Request) -> Decision {
     let caller = CancellationToken::new();
     let _drop_guard = caller.clone().drop_guard();
     let scope = TOOL_SCOPE.try_with(Clone::clone).ok();
@@ -248,6 +273,7 @@ async fn worker(st: AppState, run: Arc<RunState>, owner: Uuid, run_id: Uuid, req
         "tool_call_id": scope.as_ref().map(|s| &s.call_id),
         "parent_call_id": scope.as_ref().and_then(|s| s.parent_call_id.as_ref()),
         "decision": d.outcome, "always": d.always, "by": d.by, "reason": d.reason,
+        "answer": d.answer,
     });
     run.emit("approval.resolved", resolved.clone());
     st.events.publish(owner, "approval.resolved", resolved);
@@ -288,11 +314,12 @@ async fn audit_open(st: &AppState, owner: Uuid, id: Uuid, run_id: Uuid, req: &Re
 async fn audit_close(st: &AppState, owner: Uuid, id: Uuid, d: &Decision) {
     let r = async {
         let mut tx = audit_tx(st, owner).await?;
-        sqlx::query("UPDATE approvals SET decision = $2, always = $3, decided_by = $4, decided_at = now() WHERE id = $1")
+        sqlx::query("UPDATE approvals SET decision = $2, always = $3, decided_by = $4, answer = $5, decided_at = now() WHERE id = $1")
             .bind(id)
             .bind(d.outcome)
             .bind(&d.always)
             .bind(&d.by)
+            .bind(&d.answer)
             .execute(&mut *tx)
             .await?;
         tx.commit().await
@@ -321,7 +348,26 @@ mod tests {
     }
 
     fn yes(always: Option<&str>) -> Decision {
-        Decision { approved: true, always: always.map(str::to_string), outcome: "approved", by: Some("phone".into()), reason: None }
+        Decision { approved: true, always: always.map(str::to_string), outcome: "approved", by: Some("phone".into()), reason: None, answer: None }
+    }
+
+    #[tokio::test]
+    async fn questions_cannot_approve_actions_and_actions_cannot_receive_answers() {
+        let a = Approvals::default();
+        let (owner, run, id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (mut p, rx) = pending(owner, run);
+        p.info["tool"] = json!(crate::user_questions::TOOL);
+        a.register(id, p);
+        assert_eq!(a.answer(owner, run, id, yes(None)), Err(AnswerError::BadAnswer));
+        let d = Decision { approved:false,always:None,outcome:"answered",by:None,reason:None,answer:Some("Testing".into()) };
+        let mut invalid = d.clone(); invalid.answer = Some("x".repeat(4001));
+        assert_eq!(a.answer(owner, run, id, invalid), Err(AnswerError::BadAnswer));
+        assert_eq!(a.answer(owner, run, id, d.clone()), Ok(()));
+        assert_eq!(rx.await.unwrap().answer.as_deref(), Some("Testing"));
+        let (p, _rx) = pending(owner, run);
+        a.register(id, p);
+        assert_eq!(a.answer(owner, run, id, d), Err(AnswerError::BadAnswer));
+        assert_eq!(a.answer(owner, run, id, yes(None)), Ok(()));
     }
 
     #[tokio::test]

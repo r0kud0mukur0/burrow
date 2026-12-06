@@ -327,7 +327,7 @@ async fn approved_call(
                 always: None,
                 outcome: if allow { "approved" } else { "denied" },
                 by: Some("fixture".into()),
-                reason: None,
+                reason: None, answer: None,
             },
         )
         .unwrap();

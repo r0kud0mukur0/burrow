@@ -37,6 +37,12 @@ pub enum AdminCmd {
     /// Pause, resume or stop background work for everyone, and per-person limits.
     #[command(subcommand)]
     Automation(AutomationCmd),
+    /// Whether people may connect cloud APIs (OpenRouter, OpenAI, …) with their own keys.
+    #[command(subcommand)]
+    CloudApis(crate::cloud::CloudApisCmd),
+    /// Feedback people sent from the app: list, read in full (with pictures) and mark resolved.
+    #[command(subcommand)]
+    Feedback(crate::feedback::AdminFeedbackCmd),
 }
 
 #[derive(Subcommand)]
@@ -209,6 +215,8 @@ pub async fn run(c: &Client, cmd: AdminCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        AdminCmd::CloudApis(command) => crate::cloud::admin_cloud_apis(c, command).await,
+        AdminCmd::Feedback(command) => crate::feedback::run_admin(c, command, json_out).await,
         AdminCmd::Automation(a) => {
             let cmd = match a {
                 AutomationCmd::Pause => autonomy::Autonomy::Pause { global: true },

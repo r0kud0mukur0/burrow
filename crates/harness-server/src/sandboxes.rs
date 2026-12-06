@@ -1,7 +1,7 @@
-//! One Proxmox LXC sandbox per user, created on first use.
+//! One isolated workspace per user, created on first use.
 //!
-//! The control hub listens for `sandboxd` dialing in from each container over
-//! mTLS (certificates bound to the container's VMID and address). Agent tools
+//! OpenShell attaches `sandboxd` through authenticated exec. The legacy Proxmox
+//! backend accepts mTLS connections bound to the container's VMID/address. Tools
 //! get a [`SandboxHandle`] from [`Sandboxes::ensure`], which creates, starts
 //! and waits for the user's container as needed. Idle containers are stopped
 //! to free host memory; their `/workspace` volume persists.
@@ -56,7 +56,8 @@ async fn still_idle(db: &PgPool, user: Uuid, vmid: i32) -> sqlx::Result<bool> {
 
 
 pub struct Sandboxes {
-    prov: Provisioner,
+    prov: Option<Provisioner>,
+    openshell: Option<crate::openshell::OpenShell>,
     hub: ControlHub,
     db: PgPool,
     /// One lifecycle operation at a time per user.
@@ -67,6 +68,10 @@ impl Sandboxes {
     /// Load `provisioner.toml`, start the control endpoint (optionally on another
     /// listen address, e.g. 0.0.0.0:7443 inside a container) and connect to Proxmox.
     pub async fn start(config: &Path, listen: Option<std::net::SocketAddr>, db: PgPool) -> anyhow::Result<Arc<Self>> {
+        if std::env::var("HARNESS_WORKSPACE_BACKEND").as_deref() == Ok("openshell") {
+            return Ok(Arc::new(Self { prov: None, openshell: Some(crate::openshell::OpenShell::load(config)?),
+                hub: ControlHub::processes()?, db, locks: Mutex::new(HashMap::new()) }));
+        }
         let cfg = FileConfig::load(config)?;
         let prov = Provisioner::new(PveClient::new(&cfg.pve()?)?, cfg.sandbox.clone());
         let mut ctl = cfg.control()?;
@@ -76,12 +81,12 @@ impl Sandboxes {
         let (hub, addr, _task) = control::serve(ctl).await.context("starting the sandbox control endpoint")?;
         let n = prov.list().await.context("listing sandboxes through the Proxmox token")?.len();
         tracing::info!(%addr, sandboxes = n, "sandbox control endpoint up");
-        Ok(Arc::new(Self { prov, hub, db, locks: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(Self { prov: Some(prov), openshell: None, hub, db, locks: Mutex::new(HashMap::new()) }))
     }
 
     /// VMID ↔ address mapping of the sandbox network.
     pub fn plan(&self) -> harness_provisioner::proto::AddressPlan {
-        self.prov.settings.plan
+        self.prov.as_ref().map(|p|p.settings.plan).unwrap_or_default()
     }
 
     fn lock(&self, user: Uuid) -> Arc<tokio::sync::Mutex<()>> {
@@ -108,12 +113,14 @@ impl Sandboxes {
             }
             self.hub.disconnect(vmid);
         }
-        let info = self.prov.status(vmid).await.with_context(|| format!("sandbox {vmid} status"))?;
+        if let Some(os) = &self.openshell { return os.connect(vmid,&self.hub).await; }
+        let prov = self.prov.as_ref().context("workspace backend unavailable")?;
+        let info = prov.status(vmid).await.with_context(|| format!("sandbox {vmid} status"))?;
         // A daemon may reconnect with its stored certificate; enrollment covers a fresh container.
         self.hub.allow_enrollment(vmid, Duration::from_secs(300));
         if info.status != "running" {
             tracing::info!(vmid, %user, "starting sandbox");
-            self.prov.start(vmid).await.with_context(|| format!("starting sandbox {vmid}"))?;
+            prov.start(vmid).await.with_context(|| format!("starting sandbox {vmid}"))?;
         }
         let h = self
             .hub
@@ -123,18 +130,38 @@ impl Sandboxes {
         Ok(h)
     }
 
-    async fn vmid_of(&self, user: Uuid) -> sqlx::Result<Option<u32>> {
-        let v: Option<i32> = sqlx::query_scalar("SELECT vmid FROM user_sandboxes WHERE user_id = $1")
+    /// The user's sandbox only when it is already connected. Never creates,
+    /// starts or wakes one (cleanup must not undo an idle stop or ESTOP).
+    pub async fn connected(&self, user: Uuid) -> anyhow::Result<Option<SandboxHandle>> {
+        let Some(vmid) = self.vmid_of(user).await? else { return Ok(None) };
+        Ok(self.hub.handle(vmid).filter(|h| h.is_connected()))
+    }
+
+    async fn vmid_of(&self, user: Uuid) -> anyhow::Result<Option<u32>> {
+        let v: Option<(i32,String)> = sqlx::query_as("SELECT vmid,backend FROM user_sandboxes WHERE user_id = $1")
             .bind(user)
             .fetch_optional(&self.db)
             .await?;
-        Ok(v.map(|v| v as u32))
+        if let Some((_,ref backend))=v {
+            anyhow::ensure!(backend == if self.openshell.is_some() {"openshell"} else {"proxmox"},
+                "Workspace migration is required before this account can use the configured backend.");
+        }
+        Ok(v.map(|v| v.0 as u32))
     }
 
     async fn create_for(&self, user: Uuid) -> anyhow::Result<u32> {
-        let plan = self.prov.settings.plan;
+        if let Some(os)=&self.openshell {
+            let vmid:i32=sqlx::query_scalar("INSERT INTO user_sandboxes(user_id,vmid,backend) VALUES($1,nextval('openshell_workspace_id'),'openshell') RETURNING vmid")
+                .bind(user).fetch_one(&self.db).await?;
+            // Keep the reservation on uncertain failures; never create a second workspace
+            // or delete data just because the gateway response was lost.
+            os.create(vmid as u32).await?;
+            return Ok(vmid as u32);
+        }
+        let prov=self.prov.as_ref().context("workspace backend unavailable")?;
+        let plan = prov.settings.plan;
         let taken_db: Vec<i32> = sqlx::query_scalar("SELECT vmid FROM user_sandboxes").fetch_all(&self.db).await?;
-        let taken_pve: Vec<u32> = self.prov.list().await?.into_iter().map(|s| s.vmid).collect();
+        let taken_pve: Vec<u32> = prov.list().await?.into_iter().map(|s| s.vmid).collect();
         let Some(vmid) = (plan.base_vmid + 1..=plan.base_vmid + plan.capacity)
             .find(|v| !taken_db.contains(&(*v as i32)) && !taken_pve.contains(v))
         else {
@@ -149,7 +176,7 @@ impl Sandboxes {
         let mut spec = SandboxSpec::new(vmid);
         spec.owner = Some(format!("harness user {user}"));
         tracing::info!(vmid, %user, "creating sandbox");
-        if let Err(e) = self.prov.create(&spec).await {
+        if let Err(e) = prov.create(&spec).await {
             sqlx::query("DELETE FROM user_sandboxes WHERE user_id = $1").bind(user).execute(&self.db).await?;
             return Err(anyhow::Error::new(e).context(format!("creating sandbox {vmid}")));
         }
@@ -162,7 +189,8 @@ impl Sandboxes {
         let _g = lock.lock().await;
         let Some(vmid) = self.vmid_of(user).await? else { return Ok(()) };
         self.hub.disconnect(vmid);
-        self.prov.destroy(vmid).await.with_context(|| format!("destroying sandbox {vmid}"))?;
+        if let Some(os)=&self.openshell { os.action(vmid,"delete").await?; }
+        else { self.prov.as_ref().context("workspace backend unavailable")?.destroy(vmid).await.with_context(|| format!("destroying sandbox {vmid}"))?; }
         sqlx::query("DELETE FROM user_sandboxes WHERE user_id = $1").bind(user).execute(&self.db).await?;
         tracing::info!(vmid, %user, "destroyed sandbox");
         Ok(())
@@ -175,8 +203,10 @@ impl Sandboxes {
         let Some(vmid) = self.vmid_of(user).await? else { return Ok(()) };
         let vmid = vmid as u32;
         self.hub.disconnect(vmid);
-        if self.prov.status(vmid).await.is_ok_and(|i| i.status == "running") {
-            self.prov.stop(vmid, 10).await.with_context(|| format!("stopping sandbox {vmid}"))?;
+        if let Some(os)=&self.openshell { return os.action(vmid,"stop").await; }
+        let prov=self.prov.as_ref().context("workspace backend unavailable")?;
+        if prov.status(vmid).await.is_ok_and(|i| i.status == "running") {
+            prov.stop(vmid, 10).await.with_context(|| format!("stopping sandbox {vmid}"))?;
             tracing::warn!(vmid, %user, "stopped sandbox (ESTOP)");
         }
         Ok(())
@@ -213,7 +243,17 @@ impl Sandboxes {
             // ensure() may have refreshed last_used_at after the candidate query, before this lock.
             if !matches!(still_idle(&self.db, user, vmid).await, Ok(true)) { continue; }
             let vmid = vmid as u32;
-            match self.prov.status(vmid).await {
+            if let Some(os)=&self.openshell {
+                let Some(handle)=self.hub.handle(vmid) else {continue};
+                let probe=tokio::time::timeout(Duration::from_secs(5),handle.exec_collect(provider_probe())).await;
+                if matches!(probe,Ok(Ok(ref o)) if matches!(provider_sessions_present(o),Ok(false))) {
+                    self.hub.disconnect(vmid);
+                    if let Err(e)=os.action(vmid,"stop").await {tracing::warn!(%user,error=%e,"stopping idle OpenShell workspace failed");}
+                }
+                continue;
+            }
+            let Some(prov)=&self.prov else {continue};
+            match prov.status(vmid).await {
                 Ok(i) if i.status == "running" => {
                     // Never start a stopped runtime just to probe it, or kill detached work when its daemon is unavailable.
                     let Some(handle) = self.hub.handle(vmid) else { continue; };
@@ -221,7 +261,7 @@ impl Sandboxes {
                     let can_stop = matches!(probe, Ok(Ok(ref output)) if matches!(provider_sessions_present(output), Ok(false)));
                     if !can_stop { continue; }
                     self.hub.disconnect(vmid);
-                    match self.prov.stop(vmid, 30).await {
+                    match prov.stop(vmid, 30).await {
                         Ok(()) => tracing::info!(vmid, %user, "stopped idle sandbox"),
                         Err(e) => tracing::warn!(vmid, error = %e, "stopping idle sandbox failed"),
                     }
@@ -277,7 +317,7 @@ impl Sandboxes {
         })
         .await
         .unwrap();
-        Arc::new(Self { prov, hub, db, locks: Mutex::new(HashMap::new()) })
+        Arc::new(Self { prov: Some(prov), openshell: None, hub, db, locks: Mutex::new(HashMap::new()) })
     }
 }
 

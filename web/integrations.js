@@ -43,7 +43,7 @@ export function renderIntegrations(container, { user, onAttach, onCounts } = {})
       ] },
       { title: 'Advanced', items: [
         { id: 'network', href: '#/integrations/network', icon: 'globe', title: 'Network rules', subtitle: 'Which sites your sandbox may reach' },
-        { id: 'secrets', href: '#/integrations/secrets', icon: 'key', title: 'Secrets', subtitle: 'API keys connectors and your sandbox can use' },
+        { id: 'secrets', href: '#/integrations/secrets', icon: 'key', title: 'Secrets', subtitle: 'Project access to API keys and SSH private keys' },
       ], footer: 'Burrow asks you before a connector does anything sensitive.' },
     ], current));
   }

@@ -114,7 +114,7 @@ async fn test_state(db: PgPool, engine: SocketAddr, capacity: usize) -> AppState
     let sbx = crate::start_sandbox_ext(&db, None).await.unwrap();
     AppState(Arc::new(Inner {
         engine_slots: crate::engine_sched::Scheduler::new(capacity),
-        learning: Default::default(),
+        learning: Default::default(), whatsapp: Default::default(),
         advisor: Default::default(),
         captures: Default::default(),
         autonomy,
@@ -162,6 +162,53 @@ fn model_choice_is_checked_against_discovered_models() {
     assert!(validate_choice(&available, "advisor-model").is_ok());
     assert!(matches!(validate_choice(&available, "gone"), Err(AdvisorError::Unavailable(_))));
     assert!(matches!(validate_choice(&[], "anything"), Err(AdvisorError::Unavailable(_))));
+}
+
+#[test]
+fn advisor_chain_is_checked() {
+    use super::validate_chain;
+    let available = vec!["chat-model".to_string(), "advisor-model".to_string()];
+    let v = |list: &[&str]| validate_chain(&available, &list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert!(v(&["advisor-model", "claude", "codex:gpt-5.6-sol"]).is_ok());
+    assert!(v(&[]).is_ok(), "an empty list clears the advisors");
+    assert!(v(&["claude", "codex", "chat-model", "advisor-model"]).is_ok(), "four fit");
+    assert!(v(&["claude", "codex", "chat-model", "advisor-model", "local"]).is_err(), "at most four");
+    assert!(v(&["local", "api:or/anthropic/x@high", "claude@high"]).is_ok(), "local, cloud and effort entries");
+    assert!(v(&["claude", "claude"]).is_err(), "no duplicates");
+    assert!(v(&["gone"]).is_err(), "engine models must be discovered");
+    assert!(v(&["claude:--yolo"]).is_err(), "CLI model names are checked");
+}
+
+#[tokio::test]
+async fn chain_falls_back_in_order_and_records_every_attempt() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(db) = pool().await else { return };
+    let owner = user(&db, "chain").await;
+    let log = Arc::new(Mutex::new(MockLog::default()));
+    let addr = mock_engine(log.clone(), &["advisor-model"], None).await;
+    let st = test_state(db.clone(), addr, 1).await;
+    let (_, _, asst, _) = question_and_reply(&db, owner, "q", "a").await;
+    configure(&st, owner, None, None, None).await;
+    let mut tx = db::tenant_tx(&db, owner).await.unwrap();
+    // #1 has been retired from the engine, #2 is Claude (no workspace in tests), #3 answers.
+    let s = super::set_chain(&mut tx, owner, &["retired-model".into(), "claude".into(), "advisor-model".into()]).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(s.models, vec!["retired-model", "claude", "advisor-model"]);
+    assert_eq!(s.model.as_deref(), Some("retired-model"), "older clients see the first advisor");
+
+    let r = review(&st, owner, asst).await.expect("third advisor answers");
+    assert_eq!(r.status, "done");
+    assert_eq!(r.model, "advisor-model", "attribution is the advisor that answered");
+    let tried: Vec<(&str, bool)> = r.attempts.as_array().unwrap().iter().map(|a| (a["model"].as_str().unwrap(), a["ok"].as_bool().unwrap())).collect();
+    assert_eq!(tried, vec![("retired-model", false), ("claude", false), ("advisor-model", true)]);
+    assert!(r.attempts[1]["error"].as_str().unwrap().contains("Workspace"), "{}", r.attempts);
+    assert_eq!(log.lock().unwrap().completions.len(), 1, "the retired model is skipped, not called");
+
+    // The legacy single-model setting replaces the chain.
+    let mut tx = db::tenant_tx(&db, owner).await.unwrap();
+    let s = update_settings(&mut tx, owner, None, Some(Some("advisor-model")), None, None).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(s.models, vec!["advisor-model"]);
 }
 
 #[tokio::test]

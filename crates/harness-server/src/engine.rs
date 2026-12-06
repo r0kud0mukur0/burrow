@@ -10,6 +10,36 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 
+/// Retry decisions use transport/status information, never provider message text.
+#[derive(Debug)]
+pub struct EngineFailure {
+    pub retryable: bool,
+    pub retry_after: Option<Duration>,
+    message: String,
+}
+
+impl std::fmt::Display for EngineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.message) }
+}
+impl std::error::Error for EngineFailure {}
+
+pub fn interrupted(message: &str) -> anyhow::Error {
+    EngineFailure { retryable: true, retry_after: None, message: message.into() }.into()
+}
+
+pub fn retry_delay(error: &anyhow::Error) -> Option<Duration> {
+    if let Some(e) = error.downcast_ref::<EngineFailure>() {
+        return e.retryable.then_some(e.retry_after.unwrap_or_default());
+    }
+    error.downcast_ref::<reqwest::Error>()
+        .filter(|e| e.is_connect() || e.is_timeout() || e.is_body() || (e.is_request() && !e.is_builder()))
+        .map(|_| Duration::ZERO)
+}
+
+fn transient_status(status: u64) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -47,6 +77,10 @@ pub struct Engine {
     default_model: Option<String>,
     title_model: Option<String>,
     first_model: std::sync::Arc<tokio::sync::OnceCell<String>>,
+    /// Limit for one non-streaming completion.
+    complete_timeout: Duration,
+    /// Extra headers some services need (Anthropic's `x-api-key`).
+    headers: reqwest::header::HeaderMap,
 }
 
 impl Engine {
@@ -69,10 +103,44 @@ impl Engine {
             default_model: cfg.default_model.clone(),
             title_model: cfg.title_model.clone(),
             first_model: Default::default(),
+            complete_timeout: Duration::from_secs(60),
+            headers: Default::default(),
         })
     }
 
+    /// A client for a user's cloud API connection. `pin` fixes the host to the
+    /// address that was checked (no DNS rebinding), and redirects are never
+    /// followed, so a connection can't be bounced to another host.
+    pub fn remote(base: &str, key: String, pin: Option<(String, std::net::SocketAddr)>) -> anyhow::Result<Self> {
+        let mut b = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((host, addr)) = pin {
+            b = b.resolve(&host, addr);
+        }
+        Ok(Self {
+            http: b.build()?,
+            base: base.trim_end_matches('/').to_string(),
+            key: Some(key).filter(|k| !k.is_empty()),
+            default_model: None,
+            title_model: None,
+            first_model: Default::default(),
+            complete_timeout: Duration::from_secs(180),
+            headers: Default::default(),
+        })
+    }
+
+    /// Send one more header with every request.
+    pub fn with_header(mut self, name: &'static str, value: &str) -> anyhow::Result<Self> {
+        let mut v = reqwest::header::HeaderValue::from_str(value)?;
+        v.set_sensitive(true);
+        self.headers.insert(name, v);
+        Ok(self)
+    }
+
     fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let rb = rb.headers(self.headers.clone());
         match &self.key {
             Some(k) => rb.bearer_auth(k),
             None => rb,
@@ -157,7 +225,7 @@ impl Engine {
             .eventsource()
             .map(|ev| match ev {
                 Ok(ev) => parse_chunk(&ev.data),
-                Err(e) => vec![Err(anyhow!("engine stream error: {e}"))],
+                Err(_) => vec![Err(interrupted("engine stream connection interrupted"))],
             })
             .flat_map(stream::iter);
         Ok(Box::pin(s))
@@ -188,10 +256,44 @@ impl Engine {
         messages: &[ChatMessage],
         max_tokens: u32,
     ) -> anyhow::Result<String> {
+        self.complete_with(model, messages, max_tokens, None).await
+    }
+
+    /// [`Self::complete`] with extra request fields (such as `reasoning_effort`).
+    pub async fn complete_with(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        params: Option<&Value>,
+    ) -> anyhow::Result<String> {
+        let mut body = json!({ "model": model, "messages": messages, "max_tokens": max_tokens });
+        if let Some(Value::Object(p)) = params {
+            for (k, v) in p {
+                body[k.as_str()] = v.clone();
+            }
+        }
         let resp = self.auth(self.http
             .post(format!("{}/chat/completions", self.base)))
-            .timeout(Duration::from_secs(60))
-            .json(&json!({ "model": model, "messages": messages, "max_tokens": max_tokens }))
+            .timeout(self.complete_timeout)
+            .json(&body)
+            .send()
+            .await?;
+        let v: Value = check(resp).await?.json().await?;
+        Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// Read the text in one image with a vision-capable model (OpenAI image parts).
+    pub async fn read_image(&self, model: &str, prompt: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<String> {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let messages = json!([{ "role": "user", "content": [
+            { "type": "text", "text": prompt },
+            { "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{data}") } },
+        ]}]);
+        let resp = self.auth(self.http.post(format!("{}/chat/completions", self.base)))
+            .timeout(Duration::from_secs(90))
+            .json(&json!({ "model": model, "messages": messages, "max_tokens": 1500 }))
             .send()
             .await?;
         let v: Value = check(resp).await?.json().await?;
@@ -205,12 +307,15 @@ async fn check(resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
         return Ok(resp);
     }
     let status = resp.status();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs);
     let text = resp.text().await.unwrap_or_default();
     let msg = serde_json::from_str::<Value>(&text)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
         .unwrap_or(text);
-    Err(anyhow!("engine returned {status}: {msg}"))
+    Err(EngineFailure { retryable: transient_status(status.as_u16().into()), retry_after,
+        message: format!("engine returned {status}: {msg}") }.into())
 }
 
 /// Parse one SSE `data:` payload from an OpenAI-style stream.
@@ -224,10 +329,37 @@ pub fn parse_chunk(data: &str) -> Vec<anyhow::Result<Chunk>> {
         Err(e) => return vec![Err(anyhow!("bad engine chunk: {e}"))],
     };
     let mut out = Vec::new();
+    if !v["error"].is_null() {
+        let message = v["error"]["message"].as_str().unwrap_or("upstream stream failed");
+        let code = v["error"]["code"].as_u64()
+            .or_else(|| v["error"]["code"].as_str().and_then(|c| c.parse().ok()));
+        return vec![Err(EngineFailure { retryable: code.map(transient_status)
+            .unwrap_or(v["choices"][0]["finish_reason"] == "error"), retry_after: None,
+            message: format!("engine stream error: {message}") }.into())];
+    }
     if let Some(choice) = v["choices"].get(0) {
+        if choice["finish_reason"] == "error" {
+            return vec![Err(interrupted("engine stream ended with an upstream error"))];
+        }
         let delta = &choice["delta"];
-        if let Some(t) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
-            out.push(Ok(Chunk::Thinking(t.to_string())));
+        // Providers may mirror the same text in multiple fields. Read one
+        // representation, and never render encrypted/signature payloads.
+        let plain = ["reasoning_content", "reasoning"].iter()
+            .find_map(|key| delta[*key].as_str().filter(|t| !t.is_empty() && *t != "[REDACTED]"));
+        if let Some(text) = plain {
+            out.push(Ok(Chunk::Thinking(text.to_string())));
+        } else if let Some(details) = delta["reasoning_details"].as_array() {
+            let summaries = details.iter().any(|d| d["type"] == "reasoning.summary" && d["summary"].as_str().is_some_and(|s| !s.is_empty()));
+            for detail in details {
+                let text = match detail["type"].as_str() {
+                    Some("reasoning.summary") => detail["summary"].as_str(),
+                    Some("reasoning.text") if !summaries => detail["text"].as_str(),
+                    _ => None,
+                };
+                if let Some(text) = text.filter(|t| !t.is_empty() && *t != "[REDACTED]") {
+                    out.push(Ok(Chunk::Thinking(text.to_string())));
+                }
+            }
         }
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
             out.push(Ok(Chunk::Content(t.to_string())));
@@ -261,11 +393,35 @@ mod tests {
     }
 
     #[test]
+    fn recovery_classifies_provider_codes_without_guessing_from_messages() {
+        for code in [400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504, 529] {
+            let payload = json!({"error":{"message":"Arbitrary provider message", "code":code},
+                "choices":[{"finish_reason":"error"}]}).to_string();
+            let error = parse_chunk(&payload).pop().unwrap().unwrap_err();
+            assert_eq!(retry_delay(&error).is_some(), transient_status(code));
+        }
+        let error = parse_chunk(r#"{"error":{"message":"insufficient credits"}}"#).pop().unwrap().unwrap_err();
+        assert!(retry_delay(&error).is_none());
+        let error = parse_chunk(r#"{"choices":[{"finish_reason":"error"}]}"#).pop().unwrap().unwrap_err();
+        assert!(retry_delay(&error).is_some());
+    }
+
+    #[test]
     fn parses_reasoning_and_content() {
         let c = ok(parse_chunk(r#"{"choices":[{"index":0,"delta":{"reasoning_content":"hmm"},"finish_reason":null}]}"#));
         assert_eq!(c, vec![Chunk::Thinking("hmm".into())]);
         let c = ok(parse_chunk(r#"{"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#));
         assert_eq!(c, vec![Chunk::Content("Hi".into())]);
+    }
+
+    #[test]
+    fn parses_openrouter_thinking_without_duplicates_or_encrypted_data() {
+        let parse = |delta: Value| ok(parse_chunk(&json!({"choices":[{"delta":delta}]}).to_string()));
+        assert_eq!(parse(json!({"reasoning":"Checking the available tools."})), vec![Chunk::Thinking("Checking the available tools.".into())]);
+        assert_eq!(parse(json!({"reasoning_content":"Same update", "reasoning":"Same update", "reasoning_details":[{"type":"reasoning.text","text":"Same update"}]})), vec![Chunk::Thinking("Same update".into())]);
+        assert_eq!(parse(json!({"reasoning_details":[{"type":"reasoning.summary","summary":"Checking dependencies."},{"type":"reasoning.text","text":"Duplicate detail"},{"type":"reasoning.encrypted","data":"secret","signature":"signature"}]})), vec![Chunk::Thinking("Checking dependencies.".into())]);
+        assert_eq!(parse(json!({"reasoning_details":[{"type":"reasoning.text","text":"Installing tools."}],"content":"I will install Node."})), vec![Chunk::Thinking("Installing tools.".into()),Chunk::Content("I will install Node.".into())]);
+        assert!(parse(json!({"reasoning":"[REDACTED]","reasoning_details":[{"type":"reasoning.encrypted","data":"secret"},{"type":"reasoning.text","text":"[REDACTED]"}]})).is_empty());
     }
 
     #[test]
@@ -283,5 +439,18 @@ mod tests {
         let c = ok(parse_chunk(r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":85}}"#));
         assert!(matches!(&c[0], Chunk::Usage(u) if u["completion_tokens"] == 85));
         assert!(parse_chunk("[DONE]").is_empty());
+    }
+
+    #[test]
+    fn streaming_provider_errors_are_not_successful_empty_replies() {
+        for payload in [
+            r#"{"error":{"message":"Provider unavailable","code":502}}"#,
+            r#"{"error":{"message":"Provider unavailable"},"choices":[{"delta":{},"finish_reason":"error"}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"error"}]}"#,
+        ] {
+            let chunks = parse_chunk(payload);
+            assert_eq!(chunks.len(), 1);
+            assert!(chunks[0].is_err());
+        }
     }
 }

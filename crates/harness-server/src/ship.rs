@@ -657,6 +657,7 @@ async fn publish_inner(st: &AppState, owner: Uuid, id: Uuid, expected_head: &str
                         conversation_id: Some(conv_id),
                         run_id: None,
                         schedule_id: None,
+                        import_id: None,
                     },
                     true,
                 )
@@ -956,6 +957,7 @@ async fn poll_one(st: &AppState, owner: Uuid, id: Uuid, now: DateTime<Utc>) -> a
                     conversation_id: Some(session.conversation_id),
                     run_id: None,
                     schedule_id: None,
+                    import_id: None,
                 },
                 true,
             )
@@ -1055,6 +1057,7 @@ async fn poll_one(st: &AppState, owner: Uuid, id: Uuid, now: DateTime<Utc>) -> a
                 conversation_id: Some(session.conversation_id),
                 run_id: None,
                 schedule_id: None,
+                import_id: None,
             },
             true,
         )

@@ -38,11 +38,23 @@ fn learn_err(e: anyhow::Error) -> ApiError {
 
 // ---------- settings ----------
 
+/// Settings plus the server's own auto-compact point, for clients to show as the default.
+fn settings_json(st: &AppState, s: &learning::Settings) -> Value {
+    let mut v = json!(s);
+    v["compact_default"] = json!(st.sbx.settings.compact_at);
+    v
+}
+
 pub async fn get_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     let s = learning::settings(&mut tx).await?;
     tx.commit().await?;
-    Ok(Json(json!(s)))
+    Ok(Json(settings_json(&st, &s)))
+}
+
+/// `null` stays `Some(None)` (reset to default); a missing field is `None`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f32>>, D::Error> {
+    Option::<f32>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -50,13 +62,26 @@ pub struct SettingsPatch {
     memory_enabled: Option<bool>,
     review_enabled: Option<bool>,
     auto_apply: Option<bool>,
+    /// Share of the model's context (0.3–0.95) at which a chat is compacted; null = server default.
+    #[serde(default, deserialize_with = "present")]
+    compact_at: Option<Option<f32>>,
+    compact_memories: Option<bool>,
 }
 
 pub async fn patch_settings(State(st): State<AppState>, u: AuthUser, Json(b): Json<SettingsPatch>) -> ApiResult<Json<Value>> {
+    if let Some(Some(at)) = b.compact_at {
+        if !(0.3..=0.95).contains(&at) {
+            return Err(ApiError::BadRequest("compact_at is a share of the context between 0.3 and 0.95".into()));
+        }
+    }
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
-    let s = learning::update_settings(&mut tx, u.user.id, b.memory_enabled, b.review_enabled, b.auto_apply).await?;
+    let mut s = learning::update_settings(&mut tx, u.user.id, b.memory_enabled, b.review_enabled, b.auto_apply).await?;
+    if b.compact_at.is_some() || b.compact_memories.is_some() {
+        let patch = learning::CompactPatch { compact_at: b.compact_at, compact_memories: b.compact_memories };
+        s = learning::update_compact(&mut tx, u.user.id, &patch).await?;
+    }
     tx.commit().await?;
-    Ok(Json(json!(s)))
+    Ok(Json(settings_json(&st, &s)))
 }
 
 // ---------- memory ----------
@@ -69,6 +94,8 @@ pub struct MemoryQuery {
     #[serde(default)]
     compact: bool,
     limit: Option<i64>,
+    /// Only this project's memories.
+    project: Option<Uuid>,
 }
 
 pub async fn list_memory(State(st): State<AppState>, u: AuthUser, Query(q): Query<MemoryQuery>) -> ApiResult<Json<Value>> {
@@ -77,7 +104,7 @@ pub async fn list_memory(State(st): State<AppState>, u: AuthUser, Query(q): Quer
     let data = if q.compact {
         json!(memory::search_cards(&mut tx, q.store.as_deref(), search, q.limit.unwrap_or(30)).await?)
     } else {
-        json!(memory::list(&mut tx, q.store.as_deref(), q.status.as_deref(), search).await?)
+        json!(memory::list_in(&mut tx, q.store.as_deref(), q.status.as_deref(), search, q.project).await?)
     };
     tx.commit().await?;
     Ok(Json(json!({ "data": data })))
@@ -104,6 +131,8 @@ pub struct NewMemory {
     content: String,
     valid_from: Option<chrono::DateTime<chrono::Utc>>,
     valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Make it a project memory, seen only in that project's chats.
+    project_id: Option<Uuid>,
 }
 fn default_store() -> String {
     "memory".into()
@@ -118,10 +147,17 @@ pub async fn create_memory(State(st): State<AppState>, u: AuthUser, Json(b): Jso
     }
     let content = memory::clean(&b.content).map_err(bad)?;
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    if let Some(p) = b.project_id {
+        let visible: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)").bind(p).fetch_one(&mut *tx).await?;
+        if !visible {
+            return Err(ApiError::NotFound);
+        }
+    }
     if memory::find_duplicate(&mut tx, &b.store, &content).await?.is_some() {
         return Err(ApiError::Conflict("that is already remembered".into()));
     }
-    let mut e = memory::insert(&mut tx, u.user.id, &b.store, &content, &memory::Provenance::user()).await?;
+    let prov = memory::Provenance { project_id: b.project_id, ..memory::Provenance::user() };
+    let mut e = memory::insert(&mut tx, u.user.id, &b.store, &content, &prov).await?;
     if b.valid_from.is_some() || b.valid_until.is_some() {
         e = memory::set_validity(&mut tx, e.id, b.valid_from, b.valid_until).await?;
     }
@@ -139,6 +175,9 @@ pub struct MemoryPatch {
     valid_from: Option<Option<chrono::DateTime<chrono::Utc>>>,
     #[serde(default, deserialize_with = "super::nullable")]
     valid_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Move into a project (a project memory), or null to make it global again.
+    #[serde(default, deserialize_with = "super::nullable")]
+    project_id: Option<Option<Uuid>>,
 }
 
 pub async fn patch_memory(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uuid>, Json(b): Json<MemoryPatch>) -> ApiResult<Json<Value>> {
@@ -166,6 +205,16 @@ pub async fn patch_memory(State(st): State<AppState>, u: AuthUser, Path(id): Pat
             return Err(bad("valid_from must be earlier than valid_until"));
         }
         e = memory::set_validity(&mut tx, id, from, until).await?;
+    }
+    if let Some(p) = b.project_id {
+        if let Some(p) = p {
+            let visible: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)").bind(p).fetch_one(&mut *tx).await?;
+            if !visible {
+                return Err(ApiError::NotFound);
+            }
+        }
+        sqlx::query("UPDATE memory_entries SET project_id = $2, updated_at = now() WHERE id = $1").bind(id).bind(p).execute(&mut *tx).await?;
+        e = memory::get(&mut tx, id).await?;
     }
     // A user edit is the user vouching for the text.
     if b.content.is_some() {
@@ -440,7 +489,15 @@ async fn card_action(st: &AppState, u: &AuthUser, id: Uuid, what: &str) -> ApiRe
     Ok(Json(json!(card)))
 }
 
-pub async fn approve_card(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+pub async fn approve_card(State(st): State<AppState>, u: AuthUser, headers: axum::http::HeaderMap, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
+    if crate::imports::from_cli(&headers) {
+        let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+        let origin: Option<String> = sqlx::query_scalar("SELECT origin FROM learning_events WHERE id = $1").bind(id).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        if origin.as_deref() == Some("import") {
+            return Err(ApiError::Forbidden("Approve imports in the Burrow app.".into()));
+        }
+    }
     card_action(&st, &u, id, "approve").await
 }
 pub async fn reject_card(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -509,11 +566,11 @@ pub async fn experiments(State(st): State<AppState>, u: AuthUser, Query(q): Quer
 // `index.json` listing them). Adding one copies its SKILL.md into the user's own
 // skills, where it can be edited like any other.
 
-fn catalog_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn catalog_dir() -> Option<std::path::PathBuf> {
     std::env::var("HARNESS_SKILL_CATALOG_DIR").ok().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from)
 }
 
-fn catalog_index() -> ApiResult<Vec<Value>> {
+pub(crate) fn catalog_index() -> ApiResult<Vec<Value>> {
     let Some(dir) = catalog_dir() else { return Ok(Vec::new()) };
     let raw = match std::fs::read_to_string(dir.join("index.json")) {
         Ok(r) => r,
@@ -568,4 +625,122 @@ pub async fn install_catalog_skill(State(st): State<AppState>, u: AuthUser, Json
     let md = std::fs::read_to_string(dir.join(rel).join("SKILL.md")).map_err(|_| ApiError::NotFound)?;
     let body = SkillBody { skill_md: Some(md), name: entry["name"].as_str().map(str::to_owned), ..Default::default() };
     create_skill(State(st), u, Json(body)).await
+}
+
+// ---------- skill groups ----------
+
+use learning::groups;
+
+fn valid_group_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 48 && k.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+pub async fn list_skill_groups(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    let data = groups::list(&mut tx).await?;
+    let ungrouped: i64 = sqlx::query_scalar("SELECT count(*) FROM skills WHERE state <> 'archived' AND COALESCE(tool_group, '') = ''").fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "data": data, "ungrouped": ungrouped })))
+}
+
+pub async fn auto_group_skills(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    let grouped = groups::auto_group(&mut tx, u.user.id).await?;
+    let data = groups::list(&mut tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "grouped": grouped, "data": data })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupPut {
+    everywhere: bool,
+    #[serde(default)]
+    project_ids: Vec<Uuid>,
+    name: Option<String>,
+    keywords: Option<Vec<String>>,
+}
+
+pub async fn put_skill_group(State(st): State<AppState>, u: AuthUser, Path(key): Path<String>, Json(b): Json<GroupPut>) -> ApiResult<Json<Value>> {
+    if !valid_group_key(&key) {
+        return Err(bad("group keys use lowercase letters, digits and dashes (up to 48)"));
+    }
+    if b.everywhere && !b.project_ids.is_empty() {
+        return Err(bad("choose everywhere, or a list of projects"));
+    }
+    if b.project_ids.len() > 200 {
+        return Err(bad("at most 200 projects"));
+    }
+    let name = b.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if name.is_some_and(|n| n.chars().count() > 80) {
+        return Err(bad("name is at most 80 characters"));
+    }
+    let keywords = match b.keywords {
+        Some(k) => {
+            let k: Vec<String> = k.iter().map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+            if k.len() > 40 || k.iter().any(|w| w.chars().count() < 2 || w.chars().count() > 60) {
+                return Err(bad("up to 40 keywords, each 2 to 60 characters"));
+            }
+            Some(k)
+        }
+        None => None,
+    };
+    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    for p in &b.project_ids {
+        let ok: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND NOT archived)").bind(p).fetch_one(&mut *tx).await?;
+        if !ok {
+            return Err(bad("a selected project is not accessible or is archived"));
+        }
+    }
+    groups::set(&mut tx, u.user.id, &key, b.everywhere, b.project_ids, name, keywords).await?;
+    let g = groups::get(&mut tx, &key).await?.ok_or(ApiError::NotFound)?;
+    tx.commit().await?;
+    Ok(Json(json!(g)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillGroupAssign {
+    group: Option<String>,
+}
+
+pub async fn assign_skill_group(State(st): State<AppState>, u: AuthUser, Path(name): Path<String>, Json(b): Json<SkillGroupAssign>) -> ApiResult<Json<Value>> {
+    let key = b.group.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if key.is_some_and(|k| !valid_group_key(k)) {
+        return Err(bad("group keys use lowercase letters, digits and dashes (up to 48)"));
+    }
+    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    let s = skills::get_by_name(&mut tx, &name).await?.ok_or(ApiError::NotFound)?;
+    groups::assign(&mut tx, u.user.id, s.id, key).await?;
+    let s = skills::get_by_name(&mut tx, &name).await?.ok_or(ApiError::NotFound)?;
+    tx.commit().await?;
+    Ok(Json(json!({ "name": s.name, "tool_group": s.tool_group })))
+}
+
+#[derive(Deserialize)]
+pub struct SuggestionQuery {
+    status: Option<String>,
+    project: Option<Uuid>,
+}
+
+pub async fn list_group_suggestions(State(st): State<AppState>, u: AuthUser, Query(q): Query<SuggestionQuery>) -> ApiResult<Json<Value>> {
+    if q.status.as_deref().is_some_and(|s| !matches!(s, "pending" | "accepted" | "dismissed")) {
+        return Err(bad("status must be pending, accepted or dismissed"));
+    }
+    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    let data = groups::suggestions(&mut tx, q.status.as_deref(), q.project).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "data": data })))
+}
+
+pub async fn decide_group_suggestion(State(st): State<AppState>, u: AuthUser, Path((id, action)): Path<(Uuid, String)>) -> ApiResult<Json<Value>> {
+    let accept = match action.as_str() {
+        "accept" => true,
+        "dismiss" => false,
+        _ => return Err(ApiError::NotFound),
+    };
+    let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
+    let s = groups::decide(&mut tx, u.user.id, id, accept).await?.ok_or(ApiError::NotFound)?;
+    tx.commit().await?;
+    Ok(Json(json!(s)))
 }

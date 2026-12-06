@@ -128,7 +128,7 @@ impl Fixture {
         learning.cfg.review_every_tool_steps = 0;
         let st = AppState(Arc::new(crate::Inner {
             engine: crate::engine::Engine::new(&cfg).unwrap(),
-            cfg,
+            cfg, whatsapp: Default::default(),
             db,
             http: http.clone(),
             access: None,

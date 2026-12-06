@@ -13,10 +13,13 @@ export class RunController {
     const chat = this.chat;
     const token = ++chat.streamToken;
     chat.streaming = true;
+    chat.runStartedAt = Date.parse(chat.currentAssistant()?.created_at || "") || Date.now();
+    chat.startThinkingTimer();
     chat.runEnded = false;
     chat.runId = null;
     chat.lastEventId = null;
     chat.queued = false;
+    chat.retrying = false;
     chat.resumeFromStart = true;
     chat.eventsSeen = false;
     chat.setStreamingUI();
@@ -82,6 +85,8 @@ export class RunController {
     chat.runId = runId;
     chat.runEnded = false;
     chat.streaming = true;
+    chat.runStartedAt = Date.parse(chat.currentAssistant()?.created_at || "") || Date.now();
+    chat.startThinkingTimer();
     chat.resumeFromStart = !after || after === '0';
     chat.setStreamingUI();
     let cursor = after || '0';
@@ -160,6 +165,7 @@ export class RunController {
             if (chat.resumeFromStart) {
               message.content = '';
               message.thinking = '';
+              message.progressEnd = 0;
             }
           } else if (!chat.messages.some((m) => m.id === id)) {
             chat.messages.push({
@@ -171,6 +177,7 @@ export class RunController {
             const message = chat.messages.find((m) => m.id === id);
             message.content = '';
             message.thinking = '';
+            message.progressEnd = 0;
           }
         }
         chat.renderMessages();
@@ -180,25 +187,48 @@ export class RunController {
         chat.queued = true;
         chat.updateStreamingNode();
         break;
+      case 'run.model_changed': {
+        chat.retrying = false;
+        const message = chat.currentAssistant();
+        if (message) message.model = data.model;
+        chat.renderMessages();
+        break;
+      }
+      case 'run.retrying':
+        chat.retrying = true;
+        chat.updateStreamingNode();
+        break;
+      case 'run.retry_resumed':
+        chat.retrying = false;
+        chat.updateStreamingNode();
+        break;
+      case 'message.queued': chat.inputQueue.add(data.queued_message);break;
+      case 'messages.steered': chat.inputQueue.steered(data);break;
       case 'run.started':
+        if (data.started_at) chat.runStartedAt = Date.parse(data.started_at) || chat.runStartedAt;
         chat.queued = false;
         if (data.assistant_message_id) chat.assistantId = data.assistant_message_id;
         chat.updateStreamingNode();
         break;
       case 'thinking.delta': {
+        chat.retrying = false;
         const message = chat.currentAssistant();
         if (message) {
           if (!message.thinking) chat.thinkingStartedAt = Date.now();
           message.thinking = (message.thinking || '') + (data.text || '');
+          message.liveThinking = Array.from((message.liveThinkingActive ? message.liveThinking || '' : '') + (data.text || '')).slice(-2000).join('');
+          message.liveThinkingActive = true;
           if (!chat.thinkingTimer) chat.startThinkingTimer();
-          chat.updateStreamingNode();
+          chat.scheduleUpdate();
         }
         break;
       }
       case 'message.delta': {
+        chat.retrying = false;
         const message = chat.currentAssistant();
         if (message) {
           message.content += data.text || '';
+          if ((data.text || '').trim()) message.liveThinkingActive = false;
           chat.scheduleUpdate();
         }
         break;
@@ -228,6 +258,11 @@ export class RunController {
         break;
       }
       case 'tool.started': {
+        const message = chat.currentAssistant();
+        if (message) {
+          message.liveThinkingActive = false;
+          if (!data.parent_call_id) message.progressEnd = (message.content || '').length;
+        }
         const id = chat.assistantId;
         if (!id) break;
         const list = chat.toolActivities.get(id) || [];
@@ -291,8 +326,16 @@ export class RunController {
         if (message) {
           message.content = data.content || '';
           message.thinking = data.thinking || '';
+          message.liveThinking = '';
+          message.liveThinkingActive = false;
           chat.scheduleUpdate();
         }
+        break;
+      }
+      case 'context.compacted': {
+        if (data.reason !== 'conversation') break;
+        const n = data.memories_saved || 0;
+        toast(`This long chat was summarised so it can keep going${n ? `; ${n} detail${n === 1 ? '' : 's'} saved to memory for later` : ''}.`, 'info');
         break;
       }
       case 'learning.learned': {
@@ -346,6 +389,7 @@ export class RunController {
         break;
       }
       case 'run.ended': {
+        chat.retrying = false;
         chat.runEnded = true;
         chat.streaming = false;
         chat.queued = false;

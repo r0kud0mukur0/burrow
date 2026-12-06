@@ -1,11 +1,13 @@
 // Prompt library and model presets.
 
 import { request } from './api.js';
+import { renderImportsList } from './imports.js';
 import { h, toast, openModal, confirmDialog, formatDate, modelLabel, FALLBACK_MODELS } from './ui.js';
 
 const TABS = [
   { id: 'prompts', label: 'Prompts' },
   { id: 'presets', label: 'Presets' },
+  { id: 'imports', label: 'Imports' },
 ];
 
 function errorText(error) {
@@ -54,7 +56,7 @@ export function openLibrary({ tab = 'prompts', onChanged, container = null } = {
   const modal = container ? { close() {}, body: container, dialog: container } : openModal({ title: 'Library', wide: true, content });
   if (!container) modal.dialog.classList.add('modal-wide');
 
-  let active = tab === 'presets' ? 'presets' : 'prompts';
+  let active = ['presets', 'imports'].includes(tab) ? tab : 'prompts';
   const tabButtons = new Map();
 
   for (const item of TABS) {
@@ -81,6 +83,7 @@ export function openLibrary({ tab = 'prompts', onChanged, container = null } = {
     panel.id = `library-panel-${id}`;
     panel.setAttribute('aria-labelledby', `library-tab-${id}`);
     if (id === 'prompts') showPromptList();
+    else if (id === 'imports') renderImportsList(panel, { onChanged: changed });
     else showPresetList();
   }
 

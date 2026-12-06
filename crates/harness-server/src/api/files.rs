@@ -107,6 +107,12 @@ pub async fn get(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uuid>) 
 /// except for images, with `nosniff`, so a stored HTML file cannot run as a page.
 pub async fn content(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uuid>) -> ApiResult<Response> {
     let (info, bytes) = rag(&st)?.read_blob(u.user.id, id).await?.ok_or(ApiError::NotFound)?;
+    Ok(file_response(&info, bytes))
+}
+
+/// A stored file's bytes as a response: raster images inline, anything else as
+/// a sandboxed attachment. Also used for feedback pictures shown to admins.
+pub(crate) fn file_response(info: &FileInfo, bytes: Vec<u8>) -> Response {
     let raster = rag::extract::image_mime(&bytes).filter(|mime| matches!(*mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp"));
     let inline = info.kind == "image" && raster.is_some();
     let ctype = if inline { raster.unwrap() } else { "application/octet-stream" };
@@ -124,7 +130,7 @@ pub async fn content(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uui
     }
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
-    Ok(resp)
+    resp
 }
 
 /// Extracted text (documents), for previews and clients.

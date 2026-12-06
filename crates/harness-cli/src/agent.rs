@@ -85,9 +85,8 @@ fn os_name() -> String {
 
 fn mode_hint(mode: &str) -> &'static str {
     match mode {
-        "yolo" => "everything runs without asking",
-        "edits" => "file edits run; shell commands ask first",
-        _ => "reads run; edits and shell commands ask first",
+        "auto" => "permitted tool actions run without asking",
+        _ => "tool actions ask first, except administrator-approved commands",
     }
 }
 
@@ -106,9 +105,8 @@ pub async fn run(cfg: &mut Config, a: AgentArgs) -> anyhow::Result<()> {
         eprintln!("{DIM}(no earlier session in this folder; starting a new one){RESET}");
     }
     if let Some(m) = &a.mode {
-        if !["ask", "edits", "yolo"].contains(&m.as_str()) {
-            bail!("--mode must be ask, edits or yolo");
-        }
+        let mode = match m.as_str() { "manual" | "ask" => "manual", "auto" | "yolo" => "auto", _ => bail!("--mode must be manual or auto") };
+        c.call(Method::PUT, "/v1/me/tool-approvals", Some(&json!({"mode":mode}))).await?;
     }
     let title = format!("{} on {host}", root.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string()));
     let r = c
@@ -116,7 +114,7 @@ pub async fn run(cfg: &mut Config, a: AgentArgs) -> anyhow::Result<()> {
             "/v1/agent/sessions",
             &json!({
                 "host": host, "cwd": root.display().to_string(), "os": os_name(), "shell": shell.name(),
-                "mode": a.mode, "conversation_id": resume, "title": title,
+                "conversation_id": resume, "title": title,
                 "model": a.model.clone().or(cfg.model.clone()),
             }),
         )
@@ -124,14 +122,14 @@ pub async fn run(cfg: &mut Config, a: AgentArgs) -> anyhow::Result<()> {
     let session = r["session"].clone();
     let sid = s(&session["id"]);
     let conv = s(&session["conversation_id"]);
-    let mode = s(&session["mode"]);
+    let mode = s(&c.get("/v1/me/tool-approvals").await?["effective_mode"]);
     cfg.agent_sessions.insert(key, conv.clone());
     cfg.last_conversation = Some(conv.clone());
     cfg.save()?;
 
     eprintln!(
         "{BOLD}Burrow agent{RESET} on {CYAN}{host}{RESET} in {}\n{DIM}mode {mode}: {}. Watch and steer it from the Burrow app (Remote sessions).\n\
-         Type a message. /mode ask|edits|yolo, /stop (or Ctrl-C) stops the agent, /exit quits.{RESET}",
+         Type a message. /mode manual|auto changes your account preference; admin policy applies. /stop (or Ctrl-C) stops the agent, /exit quits.{RESET}",
         root.display(),
         mode_hint(&mode)
     );
@@ -199,7 +197,7 @@ pub async fn run(cfg: &mut Config, a: AgentArgs) -> anyhow::Result<()> {
         match ev {
             Ui::Eof => break,
             Ui::Line(line) => {
-                if st.handle_line(line, &sid).await {
+                if st.handle_line(line).await {
                     break;
                 }
             }
@@ -305,7 +303,7 @@ struct Main {
 
 impl Main {
     /// Returns true to quit.
-    async fn handle_line(&mut self, line: String, sid: &str) -> bool {
+    async fn handle_line(&mut self, line: String) -> bool {
         let t = line.trim();
         if let Some(a) = self.approvals.front().cloned() {
             let (decision, always) = match t.to_lowercase().as_str() {
@@ -358,16 +356,18 @@ impl Main {
                 false
             }
             "/help" => {
-                eprintln!("{DIM}/mode ask|edits|yolo   approval policy\n/stop                  stop the agent\n/exit                  quit (the session stays in the app){RESET}");
+                eprintln!("{DIM}/mode manual|auto      account approval preference (admin policy applies)\n/stop                  stop the agent\n/exit                  quit (the session stays in the app){RESET}");
                 prompt();
                 false
             }
             _ if t.starts_with("/mode") => {
                 let m = t[5..].trim();
-                if !["ask", "edits", "yolo"].contains(&m) {
-                    eprintln!("{DIM}(/mode ask, /mode edits or /mode yolo){RESET}");
-                } else if let Err(e) = self.c.call(Method::PATCH, &format!("/v1/agent/sessions/{sid}"), Some(&json!({ "mode": m }))).await {
+                if !["manual", "auto"].contains(&m) {
+                    eprintln!("{DIM}(/mode manual or /mode auto){RESET}");
+                } else if let Err(e) = self.c.call(Method::PUT, "/v1/me/tool-approvals", Some(&json!({ "mode": m }))).await {
                     eprintln!("{DIM}({e:#}){RESET}");
+                } else {
+                    eprintln!("{DIM}(account mode is now {m}: {}){RESET}", mode_hint(m));
                 }
                 if self.current.is_none() {
                     prompt();
@@ -509,6 +509,8 @@ impl Render {
                 }
             }
             "run.queued" => eprintln!("{DIM}(waiting for the model){RESET}"),
+            "run.retrying" => eprintln!("{DIM}\n(reconnecting to the same model; incomplete output above is discarded){RESET}"),
+            "run.retry_resumed" => eprintln!("{DIM}(continuing from saved progress){RESET}"),
             "thinking.delta" => {
                 if !self.in_thinking {
                     self.end_line();
@@ -631,9 +633,9 @@ async fn events_loop(c: Arc<Client>, conv: String, ui: mpsc::UnboundedSender<Ui>
                     "run.started" if s(&d["conversation_id"]) == conv => {
                         let _ = ui.send(Ui::Attach(s(&d["run_id"])));
                     }
-                    "agent.updated" if s(&d["conversation_id"]) == conv => {
-                        if let Some(m) = d["mode"].as_str() {
-                            let _ = ui.send(Ui::Mode(m.to_string()));
+                    "tool_policy.updated" => {
+                        if let Ok(policy) = c.get("/v1/me/tool-approvals").await {
+                            let _ = ui.send(Ui::Mode(s(&policy["effective_mode"])));
                         }
                     }
                     _ => {}

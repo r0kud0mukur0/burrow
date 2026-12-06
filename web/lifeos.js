@@ -1,5 +1,5 @@
 import { request } from './api.js';
-import { h, openModal, confirmDialog, toast, formatDate } from './ui.js';
+import { h, openModal, confirmDialog, toast, formatDate, readableText } from './ui.js';
 import { cardNode } from './learning.js';
 
 const drafts = new Map();
@@ -7,8 +7,10 @@ const dialogs = new Set();
 const memoryPanels = new Set();
 let accountEpoch = 0;
 const forgetScope = 'Permanently forget this memory and its learning copies. Original chats, feedback, capture source records, independent skill history and backups remain.';
-const validityHelp = 'Validity starts inclusively and ends exclusively. Leave a bound empty for no limit. Times are shown locally and sent in UTC.';
-const labels = {user_attested:'Your confirmation',pass:'Passed',fail:'Failed',pending:'Pending review',in_progress:'In progress',work_item:'Work item',message:'Message evidence',run:'Run evidence',tool:'Successful tool result',test:'Successful shell test',none:'No evidence',user:'You',agent:'Assistant',review:'Background review',import:'Imported'};
+const validityHelp = 'Optionally set when this starts or stops being true. Leave the dates empty if it always applies.';
+const validityText = (from, until) => from && until ? `Applies from ${formatDate(from)} until ${formatDate(until)}`
+  : from ? `Applies from ${formatDate(from)}` : until ? `Applies until ${formatDate(until)}` : 'Always applies';
+const labels = {user_attested:'Your confirmation',pass:'Passed',fail:'Failed',pending:'Pending review',in_progress:'In progress',work_item:'Work item',message:'Message evidence',run:'Run evidence',tool:'Successful tool result',test:'Successful shell test',none:'No evidence',user:'You',agent:'Assistant',review:'Background review',import:'Imported',curator:'Curator',compact:'Kept while summarising a long chat'};
 const label = value => labels[value] || String(value || '').replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
 const storeLabel = value => value === 'user' ? 'About me' : 'Note';
 const sourceLabel = value => value === 'paste' ? 'Pasted text' : value;
@@ -17,7 +19,7 @@ const button = (text, action, extra = {}) => h('button', { type: 'button', class
 const note = (text) => h('p', { class: 'muted small', text });
 const actions = (...nodes) => h('div', { class: 'life-actions' }, ...nodes);
 const field = (name, label, type = 'text', options = {}) => ({ name, label, type, ...options });
-const timestampFields = [field('valid_from', 'Valid from (inclusive)', 'datetime-local'), field('valid_until', 'Valid until (exclusive)', 'datetime-local')];
+const timestampFields = [field('valid_from', 'Applies from (optional)', 'datetime-local'), field('valid_until', 'Applies until (optional)', 'datetime-local')];
 const localTime = value => { if (!value) return ''; const date = new Date(value); if (!Number.isFinite(+date)) return ''; return new Date(+date - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
 const instant = value => value ? new Date(value).toISOString() : null;
 const parseNumber = value => { if (!value.trim()) return null; const n = Number(value); if (!Number.isFinite(n)) throw new Error('Measurements must be finite numbers.'); return n; };
@@ -88,7 +90,7 @@ export async function openPlan({ container, projectId } = {}) {
     root.replaceChildren(note(projectId ? 'Goals for this project. Selected goals are included only in this project’s chats.' : 'Personal goals. Open a project to manage its goals.'),
       actions(!projectId && button('Edit profile', () => editProfile()), button('New item', () => editItem()), button('Refresh', () => act(load)),
         !projectId && button('Export plan', () => act(async () => { const value = await request('/v1/plan/export'); if (dialog.dialog.isConnected) download('harness-plan.json', value); })), !projectId && button('Import plan', importPlan)),
-      !projectId && h('section', {}, h('h3', { text: 'Profile' }), h('p', { text: profile.mission || 'No mission yet.' }), note(profile.include_in_chat ? 'Profile included in chat' : 'Profile excluded from chat')), list);
+      ...(projectId ? [] : [h('section', {}, h('h3', { text: 'Profile' }), h('p', { text: profile.mission || 'No mission yet.' }), note(profile.include_in_chat ? 'Profile included in chat' : 'Profile excluded from chat'))]), list);
     const seen = new Set();
     const append = (item, depth) => {
       if (seen.has(item.id)) return; seen.add(item.id);
@@ -114,11 +116,11 @@ export async function openPlan({ container, projectId } = {}) {
     formDialog(`plan-item-${item?.id || 'new'}`, item ? 'Edit item' : 'New item', [
       field('title', 'Title', 'text', { required: true, max: 160 }), field('kind', 'Kind', 'select', { options: [['goal','Goal'],['project','Project'],['work_item','Work item']] }),
       field('current_state', 'Current state', 'textarea', { max: 4000 }), field('desired_state', 'Desired state', 'textarea', { max: 4000 }),
-      field('actual_value', 'Actual measurement (empty means Unknown)', 'number'), field('target_value', 'Target measurement (empty means Unknown)', 'number'), field('unit', 'Unit', 'text', { max: 40 }), field('due_date', 'Due date', 'date'),
+      field('actual_value', 'Current value (optional)', 'number'), field('target_value', 'Target value (optional)', 'number'), field('unit', 'Unit', 'text', { max: 40 }), field('due_date', 'Due date', 'date'),
       field('parent_id', 'Parent', 'select', { options: [['','No parent'], ...snapshot.items.filter(i => i.id !== item?.id).map(i => [i.id,i.title])] }),
       field('status', 'Status', 'select', { options: [['active','Active'],['in_progress','In progress'],['completed','Completed'],['archived','Archived']] }), field('include_in_chat', 'Include item in chat', 'checkbox'),
     ], initial, body => request(`/v1/plan/items${item ? `/${item.id}` : ''}`, { method: item ? 'PATCH' : 'POST', body: { ...body, project_id:projectId || item?.project_id || null, actual_value: parseNumber(body.actual_value), target_value: parseNumber(body.target_value), due_date: body.due_date || null, parent_id: body.parent_id || null } }),
-    'Changing measured or output fields makes previous criterion reviews stale. Empty measurements remain Unknown.', load);
+    'If you change the values or the desired result, its criteria will need to be checked again. Leave a value empty if you don’t know it yet.', load);
   }
   async function remove(item) {
     const ids = new Set([item.id]); let previous;
@@ -167,7 +169,7 @@ export async function openCaptures({ container } = {}) {
   const dialog=container ? (container.replaceChildren(root), { dialog: root }) : modal('Quick notes',root);let generation=0;
   async function load(){const current=++generation;const {data}=await request('/v1/captures',{query:{state:status.value||undefined,limit:100}});if(!dialog.dialog.isConnected||current!==generation)return;list.replaceChildren(...data.map(c=>h('section',{class:'life-row'},h('h3',{text:c.summary||c.content?.slice(0,120)||c.source_url||'Capture'}),note(`${label(c.state)} · ${sourceLabel(c.source)} · ${formatDate(c.captured_at)}`),button('Details',()=>openCapture(c.id,load)))));if(!data.length)list.append(note('No captures in this state.'));}
   status.onchange=()=>act(load);
-  function add(){formDialog('capture-new','New capture',[field('content','Text','textarea',{max:20000}),field('source_url','URL reference','url'),field('source','Source label','text',{max:80}),field('source_timestamp','Source timestamp','datetime-local'),...timestampFields],{source:'paste'},body=>request('/v1/captures',{method:'POST',body:{...body,source_timestamp:instant(body.source_timestamp),valid_from:instant(body.valid_from),valid_until:instant(body.valid_until)}}),`Private spans such as <private>…</private> are stripped before storage. URLs are not fetched. ${validityHelp}`,async result=>{toast(result.deduplicated?'Already captured; existing record returned.':'Capture saved for processing.','info');await load();});}
+  function add(){formDialog('capture-new','New note',[field('content','Text','textarea',{max:20000}),field('source_url','Link (optional)','url'),field('source','Where it’s from (optional)','text',{max:80}),field('source_timestamp','When it was written (optional)','datetime-local'),...timestampFields],{},body=>request('/v1/captures',{method:'POST',body:{...body,source:body.source.trim()||'paste',source_timestamp:instant(body.source_timestamp),valid_from:instant(body.valid_from),valid_until:instant(body.valid_until)}}),`Anything you put between <private> and </private> is removed before saving. Links are saved as they are; Burrow doesn’t open them. ${validityHelp}`,async result=>{toast(result.deduplicated?'Already captured; existing record returned.':'Capture saved for processing.','info');await load();});}
   await act(load);
 }
 
@@ -175,13 +177,13 @@ async function openCapture(id,changed){
   const root=h('div',{class:'life-panel'});let timer;const dialog=modal('Capture details',root,()=>clearTimeout(timer));
   async function load(){
     const c=await request(`/v1/captures/${id}`);if(!dialog.dialog.isConnected)return;
-    root.replaceChildren(h('h3',{text:c.summary||'Captured source'}),note(`${label(c.state)} · ${sourceLabel(c.source)} · captured ${formatDate(c.captured_at)}`),h('p',{class:'life-text',text:c.content||'No text'}),note(c.source_url?`URL reference (not fetched): ${c.source_url}`:'No URL reference'),
-      note(`Source timestamp: ${c.source_timestamp?formatDate(c.source_timestamp):'Unknown'}`),note(`Valid from ${c.valid_from?formatDate(c.valid_from):'unbounded'} (inclusive) until ${c.valid_until?formatDate(c.valid_until):'unbounded'} (exclusive)`),
-      note(`Retries: ${c.retry_count} · Suggested destination: ${c.suggested_destination ? JSON.stringify(c.suggested_destination) : 'None'}`),note(c.error||''),note(c.quarantine_flags?.length?`Quarantined: ${c.quarantine_flags.map(label).join(', ')}. Routing and release are unavailable.`:''),
-      note(c.routed_item_id?`Linked to item ${c.routed_item_id}`:c.routed_card_id?`Pending memory card ${c.routed_card_id}`:''));
+    root.replaceChildren(h('h3',{text:c.summary||'Captured source'}),note(`${label(c.state)} · ${sourceLabel(c.source)} · captured ${formatDate(c.captured_at)}`),h('p',{class:'life-text',text:c.content||'No text'}),note(c.source_url?`Link (not opened by Burrow): ${c.source_url}`:'No link'),
+      note(`Written: ${c.source_timestamp?formatDate(c.source_timestamp):'Unknown'}`),note(validityText(c.valid_from,c.valid_until)),
+      note(`Retries: ${c.retry_count} · Suggested destination: ${c.suggested_destination ? readableText(c.suggested_destination) : 'None'}`),note(c.error||''),note(c.quarantine_flags?.length?`Quarantined: ${c.quarantine_flags.map(label).join(', ')}. Routing and release are unavailable.`:''),
+      note(c.routed_item_id?'Linked to a plan item':c.routed_card_id?'Waiting for your approval as a memory':''));
     const row=actions(button('Refresh',()=>act(load)));
     if(c.state==='failed')row.append(button('Retry processing',()=>act(async()=>{await request(`/v1/captures/${id}/retry`,{method:'POST'});await load();await changed();})));
-    if(c.state==='ready')row.append(button('Route to item',()=>act(async()=>{const {items}=await request('/v1/plan');if(!dialog.dialog.isConnected)return;formDialog(`capture-route-${id}`,'Route to item',[field('item_id','Destination item','select',{required:true,options:items.map(i=>[i.id,i.title])})],{},body=>request(`/v1/captures/${id}/route`,{method:'POST',body:{kind:'item',...body}}),'Links this capture as evidence. It does not edit the goal.',async()=>{await load();await changed();});})),button('Propose memory',()=>formDialog(`capture-memory-${id}`,'Propose captured memory',[field('store','Store','select',{options:[['memory','Note'],['user','About me']]}),field('memory_text','Intended memory text (optional)','textarea')],{},body=>request(`/v1/captures/${id}/route`,{method:'POST',body:{kind:'memory',...body,memory_text:body.memory_text||null}}),'Creates a tainted pending card for your approval, preserving source and validity.',async result=>{await load();await changed();if(dialog.dialog.isConnected&&result.card)showCard(result.card);} )));
+    if(c.state==='ready')row.append(button('Route to item',()=>act(async()=>{const {items}=await request('/v1/plan');if(!dialog.dialog.isConnected)return;formDialog(`capture-route-${id}`,'Route to item',[field('item_id','Destination item','select',{required:true,options:items.map(i=>[i.id,i.title])})],{},body=>request(`/v1/captures/${id}/route`,{method:'POST',body:{kind:'item',...body}}),'Links this capture as evidence. It does not edit the goal.',async()=>{await load();await changed();});})),button('Propose memory',()=>formDialog(`capture-memory-${id}`,'Propose captured memory',[field('store','Store','select',{options:[['memory','Note'],['user','About me']]}),field('memory_text','Intended memory text (optional)','textarea')],{},body=>request(`/v1/captures/${id}/route`,{method:'POST',body:{kind:'memory',...body,memory_text:body.memory_text||null}}),'Creates a memory suggestion for you to approve. It keeps the note’s source and dates, and is marked as coming from outside your own words until you approve it.',async result=>{await load();await changed();if(dialog.dialog.isConnected&&result.card)showCard(result.card);} )));
     if(c.state!=='routed')row.append(button('Delete',()=>act(async()=>{if(await confirmDialog({title:'Delete capture?',message:'Deletes this un-routed capture. Other source records are unchanged.'})){await request(`/v1/captures/${id}`,{method:'DELETE'});dialog.close();await changed();}}),{class:'btn danger'}));
     root.append(row);clearTimeout(timer);if(['new','processing'].includes(c.state))timer=setTimeout(()=>act(load),5000);
   }await act(load);
@@ -192,8 +194,8 @@ export async function openFeedback(messageId){
   const epoch = accountEpoch;
   let existing;try{existing=(await request('/v1/learning/feedback',{query:{message_id:messageId}})).data[0];}catch(e){toast(e.message);return;}
   if (epoch !== accountEpoch) return;
-  formDialog(`feedback-${messageId}`,'Response feedback',[field('rating','Rating','select',{options:[['','No rating'],['1','Helpful'],['0','Neutral'],['-1','Not helpful']]}),field('correction','Correction','textarea',{max:2000})],existing||{},body=>request('/v1/learning/feedback',{method:'POST',body:{message_id:messageId,rating:body.rating===''?null:Number(body.rating),correction:body.correction}}),'Feedback alone invokes no model and changes no durable instructions. Private spans are stripped.',feedback=>{
-    const root=h('div',{class:'life-panel'},h('p',{text:feedback.correction||'Rating saved.'}),note(feedback.privacy_stripped?'Private spans were removed.':''),note(`Message ${feedback.message_id} · Run ${feedback.run_id}`));
+  formDialog(`feedback-${messageId}`,'Response feedback',[field('rating','Rating','select',{options:[['','No rating'],['1','Helpful'],['0','Neutral'],['-1','Not helpful']]}),field('correction','Correction','textarea',{max:2000})],existing||{},body=>request('/v1/learning/feedback',{method:'POST',body:{message_id:messageId,rating:body.rating===''?null:Number(body.rating),correction:body.correction}}),'Sending feedback doesn’t run the AI or change Burrow’s saved instructions. Anything between <private> and </private> is removed.',feedback=>{
+    const root=h('div',{class:'life-panel'},h('p',{text:feedback.correction||'Rating saved.'}),note(feedback.privacy_stripped?'Private text was removed.':''),note(`Message ${feedback.message_id} · Run ${feedback.run_id}`));
     const proposal=(model)=>formDialog(`feedback-proposal-${feedback.id}-${model}`,'Propose a memory change',[field('store','Store','select',{options:[['memory','Note'],['user','About me']]}),...model?[]:[field('memory_text','Intended memory','textarea',{required:true})]],{},body=>request(`/v1/learning/feedback/${feedback.id}/improvement`,{method:'POST',body}),model?'This explicit action asks the review model to draft a pending proposal. It still needs your approval.':'Creates your intended memory proposal without invoking a model. Review and approve it before use.',showCard);
     root.append(actions(button('Propose intended memory',()=>proposal(false)),button('Ask model to draft proposal',()=>proposal(true))));modal('Feedback saved',root);
   });
@@ -208,24 +210,31 @@ export function memoryManager(){
   for (const panel of memoryPanels) if (!panel.isConnected) memoryPanels.delete(panel);
   memoryPanels.add(root);
   let generation=0;
-  async function load(){const current=++generation;const {data}=await request('/v1/memory',{query:{q:search.value||undefined,status:status.value,compact:mode.checked?'true':undefined,limit:30}});if(current!==generation || epoch !== accountEpoch)return;list.replaceChildren(...data.map(entry=>h('section',{class:'life-row'},h('p',{class:'life-text',text:entry.content||entry.snippet||''}),note(`${storeLabel(entry.store)} · ${label(entry.status||'active')} · ${label(entry.origin)||'Unknown source'}`),note(`From ${entry.valid_from?formatDate(entry.valid_from):'unbounded'} until ${entry.valid_until?formatDate(entry.valid_until):'unbounded'}`),button('Details and actions',()=>act(async()=>edit(await request(`/v1/memory/${entry.id}`)))))));if(!data.length)list.append(note('No matching memory. Compact search excludes future and expired entries; turn it off to manage all records.'));}
+  async function load(){const current=++generation;const {data}=await request('/v1/memory',{query:{q:search.value||undefined,status:status.value,compact:mode.checked?'true':undefined,limit:30}});if(current!==generation || epoch !== accountEpoch)return;list.replaceChildren(...data.map(entry=>h('section',{class:'life-row'},h('p',{class:'life-text',text:entry.content||entry.snippet||''}),note(`${storeLabel(entry.store)}${entry.project_id?' · Project memory':''} · ${label(entry.status||'active')} · ${label(entry.origin)||'Unknown source'}`),note(validityText(entry.valid_from,entry.valid_until)),button('Details and actions',()=>act(async()=>edit(await request(`/v1/memory/${entry.id}`)))))));if(!data.length)list.append(note('No matching memory. Compact search excludes future and expired entries; turn it off to manage all records.'));}
   status.onchange=()=>{mode.checked=false;act(load);};mode.onchange=()=>act(load);search.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();act(load);}});
-  function edit(entry){
+  async function edit(entry){
     if (epoch !== accountEpoch) return;
-    const fields=[field('content','Memory text','textarea',{required:true}),field('store','Store','select',{options:[['memory','Note'],['user','About me']]}),...timestampFields];
-    const editor=formDialog(`memory-${entry?.id||'new'}`,entry?'Memory details':'New memory',fields,{store:'memory',...entry,valid_from:localTime(entry?.valid_from),valid_until:localTime(entry?.valid_until)},body=>{
+    let projects=[];try{projects=(await request('/v1/projects',{query:{limit:200}})).data||[];}catch{}
+    if (epoch !== accountEpoch) return;
+    // A project memory is only used in that project's chats; "Everywhere" keeps it global.
+    const scope=field('project_id','Used in','select',{options:[['','Everywhere'],...projects.map(p=>[p.id,p.name])]});
+    const fields=[field('content','Memory text','textarea',{required:true}),field('store','Store','select',{options:[['memory','Note'],['user','About me']]}),scope,...timestampFields];
+    const editor=formDialog(`memory-${entry?.id||'new'}`,entry?'Memory details':'New memory',fields,{store:'memory',...entry,project_id:entry?.project_id||'',valid_from:localTime(entry?.valid_from),valid_until:localTime(entry?.valid_until)},body=>{
       const patch={};
       // Content presence vouches for the text; unchanged dates retain full server precision.
       for(const name of ['content','store'])if(!entry||body[name]!==entry[name])patch[name]=body[name];
+      if(!entry?body.project_id:body.project_id!==(entry.project_id||''))patch.project_id=body.project_id||null;
       for(const name of ['valid_from','valid_until'])if(!entry||body[name]!==localTime(entry[name]))patch[name]=instant(body[name]);
       return request(`/v1/memory${entry?`/${entry.id}`:''}`,{method:entry?'PATCH':'POST',body:patch});
-    },`${validityHelp}${entry?` Source: ${label(entry.origin)}; ${entry.tainted?'outside content':'owner content'}. Status: ${label(entry.status)}.`:''}`,load);
+    },`${validityHelp}${entry?` Status: ${label(entry.status)}.`:''}`,load);
     if(entry){
-      editor.body.append(h('section',{class:'life-row'},h('h3',{text:'Provenance'}),
-        ...[['Conversation',entry.source_conversation_id],['Run',entry.source_run_id],['Capture',entry.source_capture_id],['Feedback',entry.source_feedback_id]].filter(([,value])=>value).map(([label,value])=>note(`${label}: ${value}`)),
+      const from=[['a chat',entry.source_conversation_id],['an assistant task',entry.source_run_id],['a quick note',entry.source_capture_id],['your feedback',entry.source_feedback_id]].filter(([,value])=>value).map(([text])=>text);
+      editor.body.append(h('section',{class:'life-row'},h('h3',{text:'Where it came from'}),
+        note(`Added by: ${label(entry.origin)||'Unknown'}${from.length?` · From ${from.join(', ')}`:''}`),
+        note(entry.tainted?'It came from a source Burrow can’t fully trust, such as a web page, file or message from someone else. Check it before relying on it.':'It came from you.'),
+        entry.taint_reasons?.length?note(`Why: ${entry.taint_reasons.map(label).join(', ')}`):null,
         note(`Created ${formatDate(entry.created_at)} · Updated ${formatDate(entry.updated_at)}`),
-        note(entry.taint_reasons?.length?`Outside content: ${entry.taint_reasons.map(label).join(', ')}`:'No taint reasons recorded.'),
-        note('Text corrections vouch for the content. Changing only validity preserves its existing taint mark and source provenance.')));
+        note('If you correct the text, it counts as confirmed by you. Changing only the dates keeps its original source.')));
       const change=async(body)=>{await request(`/v1/memory/${entry.id}`,{method:'PATCH',body});editor.close();await load();};
       editor.body.append(actions(button(entry.status==='active'?'Archive':'Restore',()=>act(()=>change({status:entry.status==='active'?'archived':'active'}))),button('Remove (undoable)',()=>remove(false)),button('Permanently forget',()=>remove(true),{class:'btn danger'})));
       async function remove(permanent){if(!await confirmDialog({title:permanent?'Permanently forget this memory?':'Remove this memory (undoable)?',message:permanent?forgetScope:'Marks this memory removed; its learning card offers Undo. Original sources remain.',confirmLabel:permanent?'Permanently forget':'Remove'}))return;await act(async()=>{await request(`/v1/memory/${entry.id}`,{method:'DELETE',query:permanent?{permanent:true}:undefined});drafts.delete(`memory-${entry.id}`);editor.close();await load();});}

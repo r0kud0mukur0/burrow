@@ -31,6 +31,7 @@ pub struct DbPolicy {
     sealer: Option<Arc<Sealer>>,
     cache: Mutex<HashMap<IpAddr, (Instant, Option<ClientPolicy>)>>,
     log_tx: mpsc::Sender<LogEntry>,
+    authenticated: bool,
 }
 
 impl DbPolicy {
@@ -84,7 +85,27 @@ pub async fn load_policy(
 }
 
 impl PolicySource for DbPolicy {
+    fn requires_authentication(&self)->bool {self.authenticated}
+    async fn policy_for_authenticated(&self, client: IpAddr, authorization: Option<&str>) -> Option<ClientPolicy> {
+        use base64::Engine;
+        if !self.authenticated {
+            return self.policy_for(client).await;
+        }
+        let value = authorization?.strip_prefix("Basic ")?;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(value).ok()?;
+        let decoded = std::str::from_utf8(&decoded).ok()?;
+        let (owner, token) = decoded.split_once(':')?;
+        let owner: Uuid = owner.parse().ok()?;
+        if !self.sealer.as_ref()?.verify_proxy_token(owner, token) { return None; }
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_sandboxes WHERE user_id=$1 AND backend='openshell')")
+            .bind(owner).fetch_one(&self.db).await.ok()?;
+        if !exists { return None; }
+        // Do not reuse the legacy IP cache: all workspaces share the gateway IP.
+        load_policy(&self.db, owner, self.mode, &self.ports, self.user_rules, self.sealer.as_deref()).await.ok()
+    }
+
     async fn policy_for(&self, client: IpAddr) -> Option<ClientPolicy> {
+        if self.authenticated { return None; }
         if let Some((t, p)) = self.cache.lock().unwrap().get(&client) {
             if t.elapsed() < CACHE_TTL {
                 return p.clone();
@@ -129,6 +150,7 @@ pub async fn start(
         sealer,
         cache: Mutex::new(HashMap::new()),
         log_tx,
+        authenticated: std::env::var("HARNESS_WORKSPACE_BACKEND").as_deref() == Ok("openshell"),
     });
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| anyhow::anyhow!("binding egress proxy {listen}: {e}"))?;
     tracing::info!(%listen, mode = settings.egress_mode.as_str(), "egress proxy listening");
@@ -141,6 +163,40 @@ pub async fn start(
     tokio::spawn(Proxy::new(proxy, policy.clone()).serve(listener));
     tokio::spawn(write_log(db, log_rx, settings.egress_log_days));
     Ok(policy)
+}
+
+#[cfg(test)] mod tests {
+    use super::*;
+    use base64::Engine;
+    #[tokio::test] async fn openshell_proxy_auth_is_owner_bound_and_fails_closed() {
+        let _guard=db::TEST_FIXTURES.write().await;
+        let Some(pool)=crate::autonomy::tests::pool().await else {return};
+        let a=crate::autonomy::tests::user(&pool,"openshell-egress-a").await;
+        let b=crate::autonomy::tests::user(&pool,"openshell-egress-b").await;
+        for user in [a,b] {
+            sqlx::query("INSERT INTO user_sandboxes(user_id,vmid,backend) VALUES($1,nextval('openshell_workspace_id'),'openshell')")
+                .bind(user).execute(&pool).await.unwrap();
+        }
+        let dir=std::env::temp_dir().join(format!("burrow-egress-{}",Uuid::now_v7()));
+        let sealer=Arc::new(Sealer::load_or_create(&dir.join("key")).unwrap());
+        let (log_tx,_)=mpsc::channel(4);
+        let policy=DbPolicy{db:pool.clone(),plan:Default::default(),mode:Mode::Allowlist,ports:vec![443],user_rules:true,
+            sealer:Some(sealer.clone()),cache:Mutex::new(HashMap::new()),log_tx,authenticated:true};
+        let auth=|owner,token:String|format!("Basic {}",base64::engine::general_purpose::STANDARD.encode(format!("{owner}:{token}")));
+        let ip="127.0.0.1".parse().unwrap();
+        for owner in [a,b] {
+            let header=auth(owner,sealer.proxy_token(owner));
+            assert_eq!(policy.policy_for_authenticated(ip,Some(&header)).await.unwrap().subject,owner.to_string());
+        }
+        let forged=auth(b,sealer.proxy_token(a));
+        assert!(policy.policy_for_authenticated(ip,Some(&forged)).await.is_none());
+        assert!(policy.policy_for_authenticated(ip,None).await.is_none());
+        assert!(policy.policy_for(ip).await.is_none());
+        sqlx::query("DELETE FROM user_sandboxes WHERE user_id=$1").bind(a).execute(&pool).await.unwrap();
+        let revoked=auth(a,sealer.proxy_token(a));
+        assert!(policy.policy_for_authenticated(ip,Some(&revoked)).await.is_none());
+        let _=std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Batch log entries into Postgres (per owner, under RLS) and prune old ones daily.

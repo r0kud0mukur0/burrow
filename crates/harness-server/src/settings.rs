@@ -80,6 +80,79 @@ pub async fn set_auth(db: &PgPool, by: Uuid, s: &AuthSettings) -> sqlx::Result<(
     Ok(())
 }
 
+/// One model the admin offers in the pickers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct OfferedModel {
+    pub id: String,
+    /// Display name; empty = derived from the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Heading the picker groups it under, e.g. "DeepSeek".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// The admin-managed "models offered" list. Empty = not configured: the pickers
+/// then show the default model, recently used models and local ones.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ModelsOffered {
+    pub models: Vec<OfferedModel>,
+}
+
+pub const MAX_OFFERED_MODELS: usize = 200;
+
+impl ModelsOffered {
+    pub fn normalized(self) -> Result<Self, String> {
+        let text = |v: Option<String>, what: &str| -> Result<Option<String>, String> {
+            let v = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if v.as_ref().is_some_and(|s| s.chars().count() > 80) {
+                return Err(format!("{what} must be at most 80 characters"));
+            }
+            Ok(v)
+        };
+        let mut out: Vec<OfferedModel> = Vec::new();
+        for m in self.models {
+            let id = m.id.trim().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            if id.len() > 200 || id.chars().any(char::is_control) {
+                return Err("model ids must be at most 200 characters, without control characters".into());
+            }
+            if out.iter().any(|o| o.id == id) {
+                continue;
+            }
+            out.push(OfferedModel { id, name: text(m.name, "a display name")?, group: text(m.group, "a group")? });
+        }
+        if out.len() > MAX_OFFERED_MODELS {
+            return Err(format!("offer at most {MAX_OFFERED_MODELS} models"));
+        }
+        Ok(Self { models: out })
+    }
+}
+
+const MODELS_KEY: &str = "models_offered";
+
+pub async fn models_offered(db: &PgPool) -> sqlx::Result<ModelsOffered> {
+    let v: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key = $1").bind(MODELS_KEY).fetch_optional(db).await?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+}
+
+pub async fn set_models_offered(db: &PgPool, by: Uuid, s: &ModelsOffered) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO server_settings (key, value, updated_by) VALUES ($1, $2, $3)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()",
+    )
+    .bind(MODELS_KEY)
+    .bind(serde_json::to_value(s).unwrap_or_default())
+    .bind(by)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +173,24 @@ mod tests {
         assert!(!s.allows("x@gmail.com"));
         assert!(!s.allows("x@notexample.com"));
         assert!(AuthSettings { google_signup: "yes".into(), ..Default::default() }.normalized().is_err());
+    }
+
+    #[test]
+    fn models_offered_normalized() {
+        let m = |id: &str, name: Option<&str>| OfferedModel { id: id.into(), name: name.map(Into::into), group: Some("  ".into()) };
+        let s = ModelsOffered { models: vec![m(" a/b ", Some(" Nice ")), m("", None), m("a/b", Some("dup")), m("c", Some(""))] }
+            .normalized()
+            .unwrap();
+        assert_eq!(s.models, vec![
+            OfferedModel { id: "a/b".into(), name: Some("Nice".into()), group: None },
+            OfferedModel { id: "c".into(), name: None, group: None },
+        ]);
+        assert!(ModelsOffered { models: vec![m("x", Some(&"n".repeat(81)))] }.normalized().is_err());
+        assert!(ModelsOffered { models: vec![m("x\ny", None)] }.normalized().is_err());
+        let many = (0..=MAX_OFFERED_MODELS).map(|i| m(&format!("m{i}"), None)).collect();
+        assert!(ModelsOffered { models: many }.normalized().is_err());
+        // Stored JSON without optional fields still reads.
+        let v: ModelsOffered = serde_json::from_value(serde_json::json!({ "models": [{ "id": "x" }] })).unwrap();
+        assert_eq!(v.models[0].name, None);
     }
 }

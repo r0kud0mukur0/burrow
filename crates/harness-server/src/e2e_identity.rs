@@ -15,7 +15,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Query, State},
-    response::Redirect,
+    response::{IntoResponse, Redirect},
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -67,8 +67,11 @@ async fn start_mock() -> (Mock, tokio::task::JoinHandle<()>) {
             m.chat_calls.lock().unwrap().push(body);
             m.chat_entered.notify_one();
             let reply = m.completion_reply.lock().unwrap().clone();
-            if let Some(reply) = reply { return Json(reply); }
-            std::future::pending::<Json<Value>>().await
+            if let Some(code) = reply.as_ref().and_then(|r| r["__status"].as_u64()) {
+                return (StatusCode::from_u16(code as u16).unwrap(), Json(json!({"error":"upstream down"}))).into_response();
+            }
+            if let Some(reply) = reply { return Json(reply).into_response(); }
+            std::future::pending::<axum::response::Response>().await
         }))
         .route(
             "/.well-known/openid-configuration",
@@ -124,6 +127,11 @@ impl Drop for H {
 }
 
 impl H {
+    /// The mock engine's address (`http://127.0.0.1:port`).
+    pub(crate) fn mock_base(&self) -> String {
+        self.mock.base.clone()
+    }
+
     pub(crate) async fn cleanup(&self) {
         for task in &self.tasks { task.abort(); }
         self.db.close().await;
@@ -142,6 +150,25 @@ impl H {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Make the mock engine answer every chat completion with `content`.
+    pub(crate) fn set_completion(&self, content: &str) {
+        *self.mock.completion_reply.lock().unwrap() = Some(json!({"choices":[{"message":{"content":content}}]}));
+    }
+
+    /// The last chat completion request the mock engine received.
+    pub(crate) fn last_chat_call(&self) -> Option<Value> {
+        self.mock.chat_calls.lock().unwrap().last().cloned()
+    }
+
+    /// Make the mock engine fail every chat completion with HTTP `code`.
+    pub(crate) fn set_completion_error(&self, code: u16) {
+        *self.mock.completion_reply.lock().unwrap() = Some(json!({ "__status": code }));
     }
 
     /// Raw GET with a bearer token, for header-level assertions (e.g. downloads).
@@ -242,7 +269,7 @@ pub(crate) async fn start() -> Option<H> {
             egress_listen: None, egress_mode: harness_egress::Mode::Allowlist, egress_ports: vec![],
             egress_user_rules: false, egress_proxy_url: String::new(), egress_log_days: 1, secrets_key_file: None,
             mcp_enabled: false, context_tokens: 200_000, compact_at: 0.5, compact_model: "mock".into(),
-        }, sealer: None, egress: None, mcp: Default::default(),
+        }, sealer: Some(Arc::new(crate::secrets::Sealer::load_or_create(&dir.join("secrets.key")).unwrap())), egress: None, mcp: Default::default(),
     };
     let rag = crate::rag::Rag::new(crate::rag::RagConfig {
         data_dir: dir.join("rag"), max_upload_bytes: 1 << 20, top_k: 4, full_context_chars: 2_000, chunk_chars: 300, chunk_overlap: 40,
@@ -250,7 +277,7 @@ pub(crate) async fn start() -> Option<H> {
     let state = AppState(Arc::new(Inner {
         engine: crate::engine::Engine::new(&cfg).unwrap(),
         engine_slots: crate::engine_sched::Scheduler::new(1),
-        learning: Default::default(), advisor: Default::default(), captures: Default::default(),
+        learning: Default::default(), whatsapp: Default::default(), advisor: Default::default(), captures: Default::default(),
         autonomy: crate::autonomy::Hub::new(&db).await.unwrap(),
         sbx, rag: Some(rag), tailscale: None, events: Default::default(), approvals: Default::default(), agents: Default::default(),
         login_throttle: Default::default(),

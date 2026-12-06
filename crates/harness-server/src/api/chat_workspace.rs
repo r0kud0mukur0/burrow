@@ -94,7 +94,9 @@ pub async fn terminal_open(State(st): State<AppState>, u: AuthUser, Path(id): Pa
         let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
         sqlx::query("UPDATE projects SET map_freshness='unknown',revision=revision+1 WHERE id=$1").bind(ctx.id).execute(&mut *tx).await?;
         tx.commit().await?;
-        let req = PtyOpenRequest { cwd: Some(ctx.workspace_root), env: st.sbx.exec_env().into_iter().collect(), ..Default::default() };
+        let mut env=st.sbx.exec_env(u.user.id);
+        env.extend(crate::github::environment(&st.db,u.user.id,ctx.github_account_id).await?);
+        let req = PtyOpenRequest { cwd: Some(ctx.workspace_root), env: env.into_iter().collect(), ..Default::default() };
         h.pty(req).await.map_err(anyhow::Error::from).map_err(ApiError::from)
     }.await;
     let mut pty = match opened { Ok(p) => p, Err(e) => { terminals().lock().unwrap().remove(&session); return Err(e); } };
@@ -163,7 +165,7 @@ pub async fn browser(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uui
     let ctx=context(&st,&u,id).await?;
     let _lease=projects::execution::lease(&st.db,u.user.id,&ctx).await?;
     let h=sandbox(&st,&u).await?;
-    crate::browser::execute(&h,&ctx.workspace_root,&st.sbx.exec_env(),&input).await.map(Json).map_err(|e|ApiError::Upstream(e.to_string()))
+    crate::browser::execute(&h,&ctx.workspace_root,&st.sbx.exec_env(u.user.id),&input).await.map(Json).map_err(|e|ApiError::Upstream(e.to_string()))
 }
 
 pub async fn terminal_list(State(st): State<AppState>, u: AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {

@@ -70,7 +70,7 @@ async fn state(pool: PgPool, rag: Arc<Rag>, base: &str) -> AppState {
     AppState(Arc::new(crate::Inner {
         engine: engine::Engine::new(&cfg).unwrap(), cfg, db: pool, http: reqwest::Client::new(),
         access: None, tailscale: None, login_throttle: Default::default(), runs: Default::default(),
-        engine_slots: engine_sched::Scheduler::new(1), learning, advisor: Default::default(), autonomy, captures: Default::default(),
+        engine_slots: engine_sched::Scheduler::new(1), learning, whatsapp: Default::default(), advisor: Default::default(), autonomy, captures: Default::default(),
         google: None, apple: None, sandboxes: None, rag: Some(rag), sbx, events: Default::default(), approvals: Default::default(), agents: Default::default(),
     }))
 }
@@ -179,7 +179,7 @@ async fn document_tools_persist_private_context_before_next_inference() {
     for (name, args) in [("kb_search", json!({"query":"Springfield office"})), ("read_document", json!({"file_id":f}))] {
         let mock = mock(Some((name, args))).await;
         let state = state(pool.clone(), rag.clone(), &mock.base).await;
-        let spec = spec(&pool, owner, Scope::default()).await;
+        let spec = spec(&pool, owner, Scope::new(vec![], vec![kb])).await;
         let conv = spec.conversation_id;
         assert_eq!(run(&state, spec).await.status, "done");
         let (taint, private) = flags(&pool, owner, conv).await;
@@ -254,6 +254,64 @@ async fn pending_attachment_setup_obeys_stop_and_run_deadline() {
         if !stop { assert!(outcome.error.unwrap().contains("budget exceeded: time (1 s)")); }
         assert!(mock.calls.lock().unwrap().is_empty());
         assert_eq!(state.engine_slots.available_permits(), 1);
+    }
+    cleanup(&pool, &rag, owner, &[f]).await;
+}
+
+#[tokio::test]
+async fn final_round_requires_an_answer_and_never_executes_more_tools() {
+    let Some((_guard, pool, rag)) = setup().await else { return };
+    let owner = user(&pool, "rag-run-final").await;
+    let f = upload_ready(&rag, owner, "notes.txt", "Office location Springfield", None).await;
+    for behavior in ["answer", "empty", "more_tools", "stream_error"] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(body.clone());
+                let final_round = body["tool_choice"] == "none";
+                let chunk = if final_round && behavior == "stream_error" {
+                    json!({"error":{"message":"Provider unavailable"},"choices":[{"delta":{},"finish_reason":"error"}]})
+                } else if !final_round || behavior == "more_tools" {
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"search","function":{"name":"kb_search","arguments":"{\"query\":\"Office location\"}"}}]},"finish_reason":"tool_calls"}]})
+                } else {
+                    json!({"choices":[{"delta":{"content":if behavior == "answer" { "The office is in Springfield." } else { " \n\n" }},"finish_reason":"stop"}]})
+                };
+                ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n")).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mock = Mock { base, calls, task };
+        let state = state(pool.clone(), rag.clone(), &mock.base).await;
+        let mut spec = spec(&pool, owner, Scope::new(vec![f], vec![])).await;
+        spec.autonomy.budget.max_steps = 2;
+        let message = spec.assistant_message_id;
+        let outcome = run(&state, spec).await;
+        assert_eq!(outcome.status, if behavior == "answer" { "done" } else { "failed" }, "{behavior}: {outcome:?}");
+        match behavior {
+            "answer" => assert!(outcome.content.contains("Springfield")),
+            "empty" => assert!(outcome.error.unwrap().contains("no answer")),
+            "more_tools" => assert!(outcome.error.unwrap().contains("budget exceeded")),
+            _ => assert!(outcome.error.unwrap().contains("Provider unavailable")),
+        }
+        {
+            let calls = mock.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[0]["tools"].is_array());
+            assert_eq!(calls[1]["tool_choice"], "none");
+            assert!(calls[1]["tools"].is_null());
+            assert!(calls[1]["messages"].as_array().unwrap().iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap().contains("Answer the user now")));
+        }
+        let mut tx = db::tenant_tx(&pool, owner).await.unwrap();
+        let (status, error, tools): (String, Option<String>, Value) = sqlx::query_as("SELECT m.status, r.error, m.tool_calls FROM messages m JOIN runs r ON r.assistant_message_id=m.id WHERE m.id=$1")
+            .bind(message).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(status, outcome.status);
+        assert_eq!(error.is_some(), behavior != "answer");
+        assert_eq!(tools.as_array().unwrap().len(), 1, "final-round calls must not execute");
     }
     cleanup(&pool, &rag, owner, &[f]).await;
 }
