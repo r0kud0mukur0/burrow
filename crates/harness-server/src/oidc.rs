@@ -78,14 +78,14 @@ pub struct Identity {
 
 impl Google {
     pub fn from_env(http: reqwest::Client) -> anyhow::Result<Option<Self>> {
-        let Some(file) = std::env::var("HARNESS_GOOGLE_CLIENT_FILE").ok().filter(|v| !v.trim().is_empty()) else {
+        let Some(file) = crate::server_config::var("HARNESS_GOOGLE_CLIENT_FILE").ok().filter(|v| !v.trim().is_empty()) else {
             return Ok(None);
         };
-        let public = std::env::var("HARNESS_PUBLIC_URL")
+        let public = crate::server_config::var("HARNESS_PUBLIC_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .context("HARNESS_PUBLIC_URL is required with HARNESS_GOOGLE_CLIENT_FILE (e.g. https://burrow.example.com)")?;
-        let issuer = std::env::var("HARNESS_OIDC_ISSUER").ok().filter(|v| !v.is_empty()).unwrap_or("https://accounts.google.com".into());
+        let issuer = crate::server_config::var("HARNESS_OIDC_ISSUER").ok().filter(|v| !v.is_empty()).unwrap_or("https://accounts.google.com".into());
         Self::new(Path::new(&file), &public, &issuer, http).map(Some)
     }
 

@@ -44,11 +44,11 @@ pub struct Config {
 }
 
 fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+    crate::server_config::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
 }
 
 fn env_opt(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+    crate::server_config::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
 impl Config {
@@ -72,9 +72,9 @@ impl Config {
         }
         Ok(Self {
             bind,
-            database_url: std::env::var("DATABASE_URL").context("DATABASE_URL is required (postgres://...)")?,
+            database_url: crate::server_config::var("DATABASE_URL").context("DATABASE_URL is required (postgres://...)")?,
             engine_base_url: env_or("ENGINE_BASE_URL", "http://127.0.0.1:11434/v1").trim_end_matches('/').to_string(),
-            engine_key_file: env_opt("ENGINE_KEY_FILE").map(PathBuf::from),
+            engine_key_file: if crate::server_config::overridden("ENGINE_API_KEY") { None } else { env_opt("ENGINE_KEY_FILE").map(PathBuf::from) },
             engine_api_key: env_opt("ENGINE_API_KEY"),
             default_model: env_opt("HARNESS_DEFAULT_MODEL"),
             access,

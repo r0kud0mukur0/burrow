@@ -60,18 +60,18 @@ pub struct LearnConfig {
 }
 
 fn env_num<T: std::str::FromStr>(k: &str, d: T) -> T {
-    std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+    crate::server_config::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d)
 }
 
 impl LearnConfig {
     pub fn from_env() -> Self {
         Self {
-            enabled: std::env::var("HARNESS_LEARNING").map(|v| v != "0").unwrap_or(true),
+            enabled: crate::server_config::var("HARNESS_LEARNING").map(|v| v != "0").unwrap_or(true),
             memory_budget_tokens: env_num("HARNESS_MEMORY_BUDGET_TOKENS", 700),
             skills_budget_tokens: env_num("HARNESS_SKILLS_BUDGET_TOKENS", 1500),
             review_every_turns: env_num("HARNESS_REVIEW_EVERY_TURNS", 4),
             review_every_tool_steps: env_num("HARNESS_REVIEW_EVERY_TOOL_STEPS", 6),
-            review_model: std::env::var("HARNESS_REVIEW_MODEL").ok().filter(|v| !v.trim().is_empty()).unwrap_or_default(),
+            review_model: crate::server_config::var("HARNESS_REVIEW_MODEL").ok().filter(|v| !v.trim().is_empty()).unwrap_or_default(),
             curator_every_days: env_num("HARNESS_CURATOR_EVERY_DAYS", 7),
         }
     }

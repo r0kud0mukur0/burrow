@@ -100,7 +100,7 @@ impl Default for Hub {
 }
 
 fn env_num(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    crate::server_config::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
 impl Hub {
@@ -708,7 +708,7 @@ async fn check_code(st: &AppState, owner: Uuid, entry: &store::OwnerNumber, code
 }
 
 fn chat_link(conversation: Uuid) -> Option<String> {
-    let base = std::env::var("HARNESS_PUBLIC_URL").ok()?;
+    let base = crate::server_config::var("HARNESS_PUBLIC_URL").ok()?;
     let base = base.trim().trim_end_matches('/');
     (!base.is_empty()).then(|| format!("{base}/#/chats/{conversation}"))
 }

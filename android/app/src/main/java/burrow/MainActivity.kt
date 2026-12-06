@@ -24,6 +24,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -173,11 +175,15 @@ class MainActivity: ComponentActivity() {
     var search by rememberSaveable { mutableStateOf("") }
     var projectPicker by remember { mutableStateOf(false) }
     Column {
-        Heading("Chats") {
+        Heading(if (state.showArchived) "Archived chats" else "Chats") {
             IconButton(onClick = { model.refresh() }) { Icon(Icons.Outlined.Refresh, "Refresh chats") }
             IconButton(onClick = { projectPicker = true }) { Icon(Icons.Outlined.EditNote, "New chat") }
         }
         OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp), placeholder = { Text("Search chats") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Show archived chats", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = state.showArchived, onCheckedChange = model::showArchived, modifier = Modifier.semantics { contentDescription = "Show archived chats" })
+        }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp)) {
             state.projects.forEach { project ->
                 val chats = state.chats.filter { it.text("project_id") == project.text("id") && it.text("title").contains(search, true) }
@@ -194,7 +200,7 @@ class MainActivity: ComponentActivity() {
             val personal = state.chats.filter { c -> state.projects.none { it.text("id") == c.text("project_id") } && c.text("title").contains(search, true) }
             if (personal.isNotEmpty()) item { Text("Recents", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleSmall) }
             items(personal, key = { it.text("id") }) { ChatRow(it, state, model) }
-            if (state.chats.isEmpty()) item { EmptyState("Start a conversation", "Create a chat or choose a project.") }
+            if (state.chats.isEmpty()) item { EmptyState(if (state.showArchived) "No archived chats" else "Start a conversation", if (state.showArchived) "Archived chats appear here. Restore one from its menu." else "Create a chat or choose a project.") }
             if (state.nextChats.isNotEmpty()) item { TextButton(onClick = { model.moreChats() }) { Text("Load more chats") } }
         }
     }
@@ -207,6 +213,7 @@ class MainActivity: ComponentActivity() {
 }
 
 @Composable private fun ChatRow(chat: JSONObject, state: UiState, model: BurrowModel) {
+    var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clickable { model.openChat(chat.text("id")) }.padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(chat.text("title", "New chat"), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (state.runs.containsValue(chat.text("id"))) {
@@ -214,6 +221,13 @@ class MainActivity: ComponentActivity() {
             Text("Working", Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelSmall)
         }
         if (state.approvals.any { it.text("conversation_id") == chat.text("id") }) Icon(Icons.Outlined.HelpOutline, "Needs your attention", tint = MaterialTheme.colorScheme.primary)
+        Box {
+            IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreHoriz, "Actions for ${chat.text("title", "chat")}") }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text(if (chat.optBoolean("archived")) "Restore chat" else "Archive chat") },
+                    onClick = { menu = false; model.archiveChat(chat) })
+            }
+        }
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
 }
@@ -253,7 +267,7 @@ class MainActivity: ComponentActivity() {
                 DropdownMenu(chatMenu, { chatMenu = false }) {
                     DropdownMenuItem(text = { Text("Rename") }, onClick = { chatMenu = false; renameText = chat.text("title"); rename = true })
                     DropdownMenuItem(text = { Text(if (chat.optBoolean("pinned")) "Unpin" else "Pin") }, onClick = { chatMenu = false; model.action { it.call("v1/conversations/${chat.text("id")}", "PATCH", obj("pinned" to !chat.optBoolean("pinned"))); model.openChat(chat.text("id")); model.refresh() } })
-                    DropdownMenuItem(text = { Text("Archive") }, onClick = { chatMenu = false; model.action { it.call("v1/conversations/${chat.text("id")}", "PATCH", obj("archived" to true)); model.closeChat(); model.refresh() } })
+                    DropdownMenuItem(text = { Text(if (chat.optBoolean("archived")) "Restore chat" else "Archive chat") }, onClick = { chatMenu = false; model.archiveChat(chat) })
                 }
             }
         }

@@ -36,7 +36,8 @@ class ChatFlowTest {
                 return when {
                     path == "/v1/auth/login" -> json(obj("token" to "test-session", "user" to user))
                     path == "/v1/me" -> json(obj("user" to user))
-                    path == "/v1/conversations" -> json(obj("data" to listOf(chat).json()))
+                    path == "/v1/conversations" -> json(obj("data" to (if ((request.requestUrl?.queryParameter("archived") == "true") == chat.optBoolean("archived")) listOf(chat) else emptyList()).json()))
+                    path == "/v1/conversations/chat-1" && request.method == "PATCH" -> { chat.put("archived", JSONObject(request.body.readUtf8()).getBoolean("archived")); json(chat) }
                     path == "/v1/projects" -> json(obj("data" to listOf(obj("id" to "project-1", "name" to "Boardsemble", "kind" to "sandbox")).json()))
                     path == "/v1/models" -> json(obj("data" to listOf(obj("id" to "gemini-test", "name" to "Gemini", "group" to "Test models")).json(), "default" to "gemini-test"))
                     path == "/v1/inbox" || path == "/v1/approvals" -> json(obj("data" to emptyList<JSONObject>().json()))
@@ -73,7 +74,7 @@ class ChatFlowTest {
         server.shutdown()
         Vault(ApplicationProvider.getApplicationContext()).clear()
     }
-    @Test fun nativeLoginStreamingQueueAndQuestionUseTheExistingModel() {
+    private fun login() {
         compose.setContent { BurrowTheme { BurrowApp(model) } }
         compose.waitUntil(5000) { compose.onAllNodesWithText("Server address").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Server address").performTextInput(server.url("/").newBuilder().host("127.0.0.1").build().toString())
@@ -83,6 +84,25 @@ class ChatFlowTest {
         compose.onNode(isToggleable()).performScrollTo().performClick()
         compose.onNodeWithText("Sign in", useUnmergedTree = true).performScrollTo().performClick()
         compose.waitUntil(10000) { compose.onAllNodesWithText("Platform implementation").fetchSemanticsNodes().isNotEmpty() }
+    }
+    @Test fun archiveFromListAndRestoreFromChat() {
+        login()
+        compose.onNodeWithContentDescription("Actions for Platform implementation").performClick()
+        compose.onNodeWithText("Archive chat").performClick()
+        compose.waitUntil(5000) { model.state.value.chats.isEmpty() }
+        compose.onNodeWithContentDescription("Show archived chats").performClick()
+        compose.waitUntil(5000) { model.state.value.chats.size == 1 }
+        compose.onNodeWithText("Platform implementation").performClick()
+        compose.waitUntil(5000) { model.state.value.chat?.optBoolean("archived") == true }
+        compose.onNodeWithContentDescription("Chat actions").performClick()
+        compose.onNodeWithText("Restore chat").performClick()
+        compose.waitUntil(5000) { model.state.value.chat == null && model.state.value.chats.isEmpty() }
+        compose.onNodeWithContentDescription("Show archived chats").performClick()
+        compose.waitUntil(5000) { model.state.value.chats.size == 1 }
+        assertFalse(model.state.value.chats.single().optBoolean("archived"))
+    }
+    @Test fun nativeLoginStreamingQueueAndQuestionUseTheExistingModel() {
+        login()
         compose.onNodeWithText("Platform implementation").performClick()
         compose.waitUntil(5000) { compose.onAllNodesWithText("Message Burrow").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Message Burrow").performTextInput("Inspect this project")

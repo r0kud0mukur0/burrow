@@ -63,6 +63,7 @@ mod runs;
 mod sandboxes;
 mod openshell;
 mod settings;
+mod server_config;
 mod model_catalog;
 mod sharing;
 mod ship;
@@ -251,6 +252,9 @@ async fn import_hermes(args: &[String]) -> anyhow::Result<()> {
 async fn serve() -> anyhow::Result<()> {
     let cfg = config::Config::from_env()?;
     let db = db::connect(&cfg.database_url).await?;
+
+    server_config::load(&db).await?;
+    let cfg = config::Config::from_env()?;
 
     let mut tx = db::system_tx(&db).await?;
     let orphaned = store::fail_orphaned_runs(&mut tx).await?;

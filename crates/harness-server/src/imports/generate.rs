@@ -105,7 +105,7 @@ pub async fn draft(st: &AppState, owner: Uuid, text: &str, source_url: Option<&s
             Err(e) => tracing::warn!("skill draft: local model failed: {e:#}"),
         }
     }
-    let targets = crate::provider_bridge::import_fallback(std::env::var("HARNESS_IMPORT_CLOUD_FALLBACK").ok().as_deref())?;
+    let targets = crate::provider_bridge::import_fallback(crate::server_config::var("HARNESS_IMPORT_CLOUD_FALLBACK").ok().as_deref())?;
     anyhow::ensure!(!targets.is_empty(), "no cloud backup configured");
     let prompt = cli_prompt(text);
     let mut failures = vec![];

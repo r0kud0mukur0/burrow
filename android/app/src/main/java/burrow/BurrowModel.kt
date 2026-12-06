@@ -21,7 +21,7 @@ data class UiState(
     val attachments: List<JSONObject> = emptyList(), val selectedModel: String = "", val mode: String = "build",
     val thinking: String = "", val activity: String = "", val reconnecting: Boolean = false,
     val policy: JSONObject = JSONObject(), val activeRun: String = "", val startedAt: Long = 0,
-    val nextChats: String = "", val progressBoundary: Int = 0, val uploads: Int = 0
+    val nextChats: String = "", val progressBoundary: Int = 0, val uploads: Int = 0, val showArchived: Boolean = false
 )
 
 class BurrowModel(application: Application): AndroidViewModel(application) {
@@ -34,6 +34,7 @@ class BurrowModel(application: Application): AndroidViewModel(application) {
     private var runJob: Job? = null
     private var suspendedJob: Job? = null
     private var generation = 0
+    private var chatListVersion = 0
     private var sequence = 0
     private var assistantId = ""
     private var pendingSend: Pair<String,String>? = null
@@ -87,9 +88,23 @@ class BurrowModel(application: Application): AndroidViewModel(application) {
     }
     fun registerPush() = action { client -> Push.register(getApplication(), client, mutable.value.user?.text("id").orEmpty()) }
     fun refresh() = action { refreshAll() }
+    fun showArchived(value: Boolean) {
+        chatListVersion++
+        mutable.update { it.copy(showArchived = value, chats = emptyList(), nextChats = "") }
+        refresh()
+    }
+    fun archiveChat(chat: JSONObject) = action { client ->
+        val id = chat.text("id")
+        client.call("v1/conversations/$id", "PATCH", obj("archived" to !chat.optBoolean("archived")))
+        if (api !== client) return@action
+        if (mutable.value.chat?.text("id") == id) closeChat()
+        refreshAll()
+    }
     private suspend fun refreshAll() = coroutineScope {
         val client = api ?: return@coroutineScope
-        val chats = async { client.call("v1/conversations?limit=100") }
+        val version = ++chatListVersion
+        val archived = mutable.value.showArchived
+        val chats = async { client.call("v1/conversations?limit=100&archived=$archived") }
         val projects = async { client.call("v1/projects?limit=200") }
         val models = async { client.call("v1/models") }
         val approvals = async { client.call("v1/approvals") }
@@ -97,13 +112,17 @@ class BurrowModel(application: Application): AndroidViewModel(application) {
         val chatId = mutable.value.chat?.text("id")
         val policy = async { client.call(if (chatId == null) "v1/me/tool-approvals" else "v1/conversations/$chatId/tool-approvals") }
         val c = chats.await(); val p = projects.await(); val m = models.await(); val a = approvals.await(); val i = inbox.await(); val pol = policy.await()
+        if (api !== client || version != chatListVersion) return@coroutineScope
         mutable.update { it.copy(chats = c.rows(), projects = p.rows(), models = m.rows(), approvals = a.rows(), inbox = i.rows(),
             policy = if (it.chat?.text("id") == chatId) pol else it.policy, nextChats = c.text("next_before"), selectedModel = it.selectedModel.ifBlank { m.text("default") }) }
     }
     fun moreChats() = action { client ->
         val cursor = mutable.value.nextChats
+        val version = chatListVersion
+        val archived = mutable.value.showArchived
         if (cursor.isNotEmpty()) {
-            val result = client.call("v1/conversations?limit=100&before=${Uri.encode(cursor)}")
+            val result = client.call("v1/conversations?limit=100&archived=$archived&before=${Uri.encode(cursor)}")
+            if (api !== client || version != chatListVersion || mutable.value.nextChats != cursor) return@action
             mutable.update { it.copy(chats = (it.chats + result.rows()).distinctBy { chat -> chat.text("id") }, nextChats = result.text("next_before")) }
         }
     }

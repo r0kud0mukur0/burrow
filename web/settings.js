@@ -14,16 +14,18 @@ import { rolesSection } from './roles.js';
 import { whatsappSection } from './whatsapp.js';
 import { githubSection } from './github.js';
 import { toolApprovalsSection } from './tool-approvals.js';
+import { serverConfigurationSection } from './server-config.js';
 
 export const UI_VERSION = 'ui-20261201b';
 
 const TITLES = {
+  server: 'Server configuration',
   approvals: 'Tool approvals', approvalpolicy: 'Tool approval policy',
   account: 'Account', devices: 'Signed-in devices', instructions: 'Custom instructions', advisor: 'Advisor', roles: 'Roles', cloud: 'Cloud APIs', coding: 'Subscriptions', compact: 'Long chats', whatsapp: 'WhatsApp',
   prompts: 'Prompts', presets: 'Presets', imports: 'Imports', sandbox: 'Your workspace', github: 'GitHub', privacy: 'Privacy', about: 'About',
   users: 'Users', invite: 'Invite someone', automations: 'Automations for everyone', usage: 'Usage', groups: 'Groups', signin: 'Sign-in options', models: 'Models offered', audit: 'Audit log', feedback: 'Feedback',
 };
-const ADMIN = { users: 'users', invite: 'invites', usage: 'usage', groups: 'groups', signin: 'signin', models: 'models', audit: 'audit', feedback: 'feedback', approvalpolicy: 'approvalpolicy' };
+const ADMIN = { server: 'server', users: 'users', invite: 'invites', usage: 'usage', groups: 'groups', signin: 'signin', models: 'models', audit: 'audit', feedback: 'feedback', approvalpolicy: 'approvalpolicy' };
 
 export function renderSettings(container, options = {}) {
   const { onSignOut, onDeleted, onUserChanged, onLibraryChanged, googleAvailable } = options;
@@ -68,6 +70,7 @@ export function renderSettings(container, options = {}) {
         { id: 'whatsapp', href: '#/settings/whatsapp', icon: 'chats', title: 'WhatsApp', subtitle: 'Notifications and chats from your phone' },
       ] },
       admin ? { title: 'Admin', items: [
+        { id: 'server', href: '#/settings/server', icon: 'sliders', title: 'Server configuration', subtitle: 'Local AI, service addresses and run limits' },
         { id: 'approvalpolicy', href: '#/settings/approvalpolicy', icon: 'lock', title: 'Tool approval policy', subtitle: 'Manual / Auto for all users' },
         { id: 'users', href: '#/settings/users', icon: 'users', title: 'Users' },
         { id: 'invite', href: '#/settings/invite', icon: 'mail', title: 'Invite someone' },
@@ -132,6 +135,7 @@ export function renderSettings(container, options = {}) {
     else if (key === 'devices') host.append(devicesSection());
     else if (key === 'approvals') host.append(toolApprovalsSection());
     else if (key === 'approvalpolicy') host.append(toolApprovalsSection(true));
+    else if (key === 'server') host.append(serverConfigurationSection());
     else if (key === 'instructions') host.append(instructionsSection());
     else if (key === 'advisor') host.append(advisorSection());
     else if (key === 'roles') host.append(rolesSection());
