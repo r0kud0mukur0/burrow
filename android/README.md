@@ -70,7 +70,7 @@ This test permanently deletes that account and its data; never use a real accoun
 Place a private `files/physical-release.json` in the debug app's sandbox with
 `disposable: true`, `server` (HTTPS URL), `email`, `password`, `owner` (user ID),
 `conversation` (chat ID), and `title` (chat title). Run the instrumentation class
-`com.shinymewtwo.harness.PhysicalReleaseTest` with `physicalRelease=true`. It writes
+`com.example.harness.PhysicalReleaseTest` with `physicalRelease=true`. It writes
 `files/physical-release-ready.json` after login and push registration. A separate
 trusted sender must send a data-only FCM message to its `token`, with `owner_id`
 and `conversation_id` from the file and a unique `inbox_id`, within 90 seconds.

@@ -1,4 +1,4 @@
-package com.shinymewtwo.harness
+package com.example.harness
 
 import android.app.NotificationManager
 import android.app.KeyguardManager
