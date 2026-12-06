@@ -6,6 +6,9 @@ Deploy Burrow with **Docker Compose and NVIDIA OpenShell**: Compose runs the API
 
 ## Features
 
+Public changes use protected pull requests. Merges deploy the demo automatically;
+private/local installations update manually. See [releases and deployments](docs/RELEASES.md).
+
 - Email and password accounts, admin user management, optional invite codes, groups and resource grants, and per-device sessions.
 - Streaming chat with thinking, generated titles, search, regeneration, edit-as-branch, and reply resume after a disconnect.
 - Web search through SearXNG, URL fetching, and document retrieval with citations.
