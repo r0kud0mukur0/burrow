@@ -225,7 +225,7 @@ pub async fn authorize_job(st: &AppState, run: &Arc<RunState>, owner: Uuid, revi
 }
 
 pub async fn authorize(st: &AppState, run: &Arc<RunState>, owner: Uuid, run_id: Uuid, name: &str, args: &Value, source: &str) -> anyhow::Result<()> {
-    if matches!(name, "ask_user" | "code_mode" | "task_blocked") { return Ok(()); }
+    if matches!(name, "ask_user" | "code_mode" | "task_blocked" | "chat_review_status") { return Ok(()); }
     let policy = policy(st).await?;
     let preferred = preference(st, owner, Some(run.conversation_id)).await?;
     if policy.permits(&preferred, name, args) {

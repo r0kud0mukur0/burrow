@@ -295,7 +295,7 @@ fn history(system_prompt: Option<&str>, branch: &[Message]) -> Vec<ChatMessage> 
 /// Insert an assistant reply under `parent` (a user message), commit, and start the run.
 async fn start_reply(
     st: &AppState,
-    mut tx: Tx,
+    tx: Tx,
     owner: Uuid,
     conversation_id: Uuid,
     parent: &Message,
@@ -303,6 +303,14 @@ async fn start_reply(
     idem: Option<&str>,
     created: Value,
     sandbox: bool,
+) -> ApiResult<std::sync::Arc<runs::RunState>> {
+    start_reply_with_autonomy(st, tx, owner, conversation_id, parent, model, idem, created, sandbox, Default::default()).await
+}
+
+pub(crate) async fn start_reply_with_autonomy(
+    st: &AppState, mut tx: Tx, owner: Uuid, conversation_id: Uuid, parent: &Message,
+    model: Option<&str>, idem: Option<&str>, created: Value, sandbox: bool,
+    autonomy: crate::autonomy::RunCtx,
 ) -> ApiResult<std::sync::Arc<runs::RunState>> {
     let conv = store::get_conversation(&mut tx, conversation_id).await?;
     if created.get("queued_messages").is_none() && let Some(command) = crate::chat_goals::command(&parent.content) {
@@ -337,6 +345,11 @@ async fn start_reply(
     let pinned = if member { None } else { Some(crate::context::pinned_scope(&mut tx, conversation_id, conv.project_id).await?) };
     let run_id = new_id();
     let asst = store::begin_assistant(&mut tx, owner, conversation_id, parent.id, &model, run_id, idem).await?;
+    if created["chat_review"] == true {
+        crate::autonomy::reservations::reserve(&mut tx, owner, run_id, "schedule", autonomy.budget.max_tokens.unwrap_or(0)).await?;
+        sqlx::query("INSERT INTO conversation_reviews(conversation_id,owner_id,message_id,run_id,status) VALUES($1,$2,$3,$4,'unfinished') ON CONFLICT(conversation_id) DO UPDATE SET message_id=$3,run_id=$4,status='unfinished',reason='',updated_at=now()")
+            .bind(conversation_id).bind(owner).bind(asst).bind(run_id).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
 
     let mut created = created;
@@ -379,7 +392,7 @@ async fn start_reply(
             rag_scope: if member {None} else { let (f, k) = pinned.unwrap_or_default(); crate::context::merge_scope(branch_scope(st, &branch), f, k) },
             model,
             created,
-            autonomy: Default::default(),
+            autonomy,
         },
     ))
 }

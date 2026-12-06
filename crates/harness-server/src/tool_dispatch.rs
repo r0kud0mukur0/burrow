@@ -143,6 +143,9 @@ impl Dispatch {
 
     async fn execute_authorized(self: &Arc<Self>, call: &Record, cancel: CancellationToken) -> anyhow::Result<ToolOutput> {
         let name = call.name.as_str();
+        if name == autonomy::chat_review::TOOL {
+            return Ok(ToolOutput {text:autonomy::chat_review::record(&self.state,&self.spec,&call.arguments).await?,sources:vec![]});
+        }
         if let Some(ctx)=&self.spec.project { drop(crate::projects::execution::lease(&self.state.db,self.spec.owner,ctx).await?); }
         let project=self.spec.project.as_ref().map(|context|crate::projects::execution::Call {context,pool:&self.state.db,message:self.spec.assistant_message_id,run:self.spec.run_id});
         if name == "code_mode" {

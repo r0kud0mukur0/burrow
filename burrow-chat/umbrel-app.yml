@@ -1,0 +1,32 @@
+manifestVersion: 2.0
+id: burrow-chat
+category: ai
+name: Burrow
+version: "0.1.0"
+tagline: Your AI workspace, on your server
+description: >-
+  Chat, organize project knowledge, run coding agents and schedule work with your own AI providers.
+
+
+  Intel/AMD only. Requires Landlock enabled on the Linux host, at least 8 GB RAM and 30 GB free storage. Configure a cloud provider or an external local AI server in Burrow after signing in.
+
+
+  This community package includes NVIDIA OpenShell. Its trusted gateway controls the host Docker daemon and therefore has host-level authority. Install only if you trust this package and its updates. The Burrow API and coding workspaces do not receive the Docker socket. This exception does not meet the official Umbrel App Store packaging requirements.
+
+
+  Sign in with admin@burrow.local and the password displayed by Umbrel, then change it in Settings. Link WhatsApp by scanning the QR code with your physical phone; no Android VM is needed.
+releaseNotes: ""
+developer: Burrow contributors
+website: https://github.com/r0kud0mukur0/burrow
+dependencies: []
+repo: https://github.com/r0kud0mukur0/burrow
+support: https://github.com/r0kud0mukur0/burrow/issues
+port: 3180
+icon: https://raw.githubusercontent.com/r0kud0mukur0/burrow/main/web/icon.svg
+gallery: []
+path: ""
+defaultUsername: admin@burrow.local
+defaultPassword: ""
+deterministicPassword: true
+submitter: Burrow contributors
+submission: https://github.com/r0kud0mukur0/burrow

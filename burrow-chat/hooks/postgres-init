@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+psql -v ON_ERROR_STOP=1 -U postgres -v password="$HARNESS_DB_PASSWORD" <<'SQL'
+CREATE ROLE harness LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'password';
+CREATE DATABASE harness OWNER harness;
+\connect harness
+CREATE EXTENSION vector;
+CREATE EXTENSION citext;
+SQL

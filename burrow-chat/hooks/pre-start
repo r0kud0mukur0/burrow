@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+APP_DIR="${APP_DATA_DIR:-$(readlink -f "$(dirname "${BASH_SOURCE[0]}")/..")}"
+DATA_DIR="${APP_DATA_ROOT:-${APP_DIR}/data}"
+[[ $(uname -m) == x86_64 ]] || { echo 'Burrow OpenShell requires Intel/AMD x86_64.' >&2; exit 1; }
+grep -qw landlock /sys/kernel/security/lsm || { echo 'Enable Landlock on this host before installing Burrow.' >&2; exit 1; }
+[[ "$DATA_DIR" =~ ^/[a-zA-Z0-9/_.-]+$ ]] || { echo 'Burrow requires an absolute data path without spaces.' >&2; exit 1; }
+[[ "${APP_BURROW_CHAT_GATEWAY_IP:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Cannot find the Docker bridge gateway.' >&2; exit 1; }
+mkdir -p "$DATA_DIR"/{app,client,keys,config,gateway-state,postgres}
+gateway=quay.io/ai-openshell/gateway:0.1.11@sha256:bd9d96fe8c9dd178028e74a99f9212fc00098123bae238a25d340ad9426b646e
+if [[ ! -d "$DATA_DIR/pki" ]]; then
+  staging=$(mktemp -d "$DATA_DIR/.pki-XXXXXXXX")
+  # Generation is atomic: never rotate a restored or existing gateway identity.
+  docker run --rm --user 0:0 -v "$staging:/pki" "$gateway" generate-certs --output-dir /pki --server-san "$APP_BURROW_CHAT_GATEWAY_IP"
+  mv "$staging" "$DATA_DIR/pki"
+fi
+for file in ca.crt server/tls.crt server/tls.key client/tls.crt client/tls.key jwt/signing.pem jwt/public.pem jwt/kid; do
+  test -s "$DATA_DIR/pki/$file" || { echo "Incomplete gateway identity: $file. Restore the matching backup; refusing to replace keys." >&2; exit 1; }
+done
+if [[ ! -f "$DATA_DIR/keys/sealing-key" ]]; then head -c 32 /dev/urandom > "$DATA_DIR/keys/sealing-key"; fi
+test "$(wc -c < "$DATA_DIR/keys/sealing-key")" = 32
+client_dir="$DATA_DIR/client/openshell/gateways/https___${APP_BURROW_CHAT_GATEWAY_IP}_17670/mtls"
+mkdir -p "$client_dir"
+cp "$DATA_DIR/pki/ca.crt" "$DATA_DIR/pki/client/tls.crt" "$DATA_DIR/pki/client/tls.key" "$client_dir/"
+cat > "$DATA_DIR/config/gateway.toml" <<EOF
+[openshell]
+version = 2
+[openshell.gateway]
+compute_driver = "docker"
+guest_tls_ca = "$DATA_DIR/pki/ca.crt"
+[openshell.gateway.gateway_jwt]
+signing_key_path = "$DATA_DIR/pki/jwt/signing.pem"
+public_key_path = "$DATA_DIR/pki/jwt/public.pem"
+kid_path = "$DATA_DIR/pki/jwt/kid"
+gateway_id = "burrow-umbrel"
+[openshell.drivers.docker]
+socket_path = "/var/run/docker.sock"
+image_pull_policy = "if_not_present"
+sandbox_label = "burrow-umbrel"
+grpc_endpoint = "https://$APP_BURROW_CHAT_GATEWAY_IP:17670"
+host_gateway_ip = "127.0.0.1"
+sandbox_runtime_image = "quay.io/ai-openshell/sandbox:0.1.11@sha256:bb4acf54be4389e49bd51da83d6dbbd2c37e4ef889fc8e5b961f57179b7a77ae"
+supervisor_image = "quay.io/ai-openshell/supervisor:0.1.11@sha256:32be028b0d174e7e2144d3c373ff7b377110f2ed6456c51a2fbd0d66f5365820"
+persist_workspace = true
+EOF
+cat > "$DATA_DIR/client/openshell.toml" <<EOF
+endpoint = "https://$APP_BURROW_CHAT_GATEWAY_IP:17670"
+config_home = "/runtime"
+cli = "/usr/local/bin/openshell"
+image = "ghcr.io/r0kud0mukur0/burrow-workspace:umbrel-20261206"
+policy = "/runtime/workspace-policy.yaml"
+cpu = 2
+memory = "4Gi"
+EOF
+cp "$APP_DIR/hooks/workspace-policy.yaml" "$DATA_DIR/client/workspace-policy.yaml"
+chown -R 1000:1000 "$DATA_DIR/client" "$DATA_DIR/keys"
+chown 1000:1000 "$DATA_DIR/app"
+chmod 400 "$DATA_DIR/keys/sealing-key"
+chown -R 0:0 "$DATA_DIR/pki" "$DATA_DIR/config" "$DATA_DIR/gateway-state"
+# Refuse installation if the published workspace image is unavailable.
+docker pull ghcr.io/r0kud0mukur0/burrow-workspace:umbrel-20261206

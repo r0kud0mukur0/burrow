@@ -211,6 +211,15 @@ async fn create_admin(args: &[String]) -> anyhow::Result<()> {
     accounts::validate_password(&password).map_err(anyhow::Error::msg)?;
     let db = db_only().await?;
     let hash = accounts::hash_password(password).await?;
+    if args.iter().any(|a| a == "--if-empty") {
+        // Installation bootstrap never resets an existing account on restart.
+        let mut tx=db.begin().await?;
+        sqlx::query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO users(id,email,name,role,password_hash) SELECT $1,$2,$3,'admin',$4 WHERE NOT EXISTS(SELECT 1 FROM users)")
+            .bind(db::new_id()).bind(&email).bind(&name).bind(&hash).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     let u = accounts::create_user(&db, &email, &name, "admin", Some(&hash)).await?;
     println!("created admin {} ({})", u.email, u.id);
     Ok(())
