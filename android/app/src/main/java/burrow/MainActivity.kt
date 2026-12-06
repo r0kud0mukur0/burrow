@@ -104,7 +104,7 @@ class MainActivity: ComponentActivity() {
     var resource by remember { mutableStateOf<ResourceSpec?>(null) }
     BackHandler(state.chat != null || resource != null) { if (state.chat != null) model.closeChat() else resource = null }
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }, bottomBar = {
-        if (state.user != null && !state.user!!.optBoolean("must_change_password")) NavigationBar {
+        if (state.user != null && state.aiConsentAccepted && !state.user!!.optBoolean("must_change_password")) NavigationBar {
             listOf("Chats" to Icons.AutoMirrored.Outlined.Chat, "Projects" to Icons.Outlined.FolderOpen,
                 "Inbox" to Icons.Outlined.NotificationsNone, "Browse" to Icons.Outlined.GridView, "Settings" to Icons.Outlined.Settings).forEach { (title, icon) ->
                 NavigationBarItem(selected = tab == title, onClick = { model.closeChat(); resource = null; tab = title }, icon = { Icon(icon, title) }, label = { Text(title) })
@@ -116,6 +116,7 @@ class MainActivity: ComponentActivity() {
                 !state.ready -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 state.user == null -> SignIn(model, state.busy)
                 state.user!!.optBoolean("must_change_password") -> PasswordPage(model)
+                !state.aiConsentAccepted -> AIConsentScreen(model, state)
                 state.chat != null -> ChatScreen(model, state)
                 resource != null -> ResourceScreen(model, resource!!, onBack = { resource = null })
                 tab == "Chats" -> ChatsScreen(model, state)
@@ -125,6 +126,24 @@ class MainActivity: ComponentActivity() {
                 else -> SettingsScreen(model, state) { resource = it }
             }
         }
+    }
+}
+
+@Composable fun AIConsentScreen(model: BurrowModel, state: UiState) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Text("Before using AI", style = MaterialTheme.typography.headlineSmall)
+        Text("Your server", style = MaterialTheme.typography.titleMedium)
+        Text(model.api?.credentials?.server.orEmpty())
+        Text(AIConsent.disclosure)
+        Text("Services listed by this server", style = MaterialTheme.typography.titleMedium)
+        if (!state.modelsLoaded) Text("Loading the server's AI services…")
+        else if (state.aiServices.isEmpty()) Text("No named services are available. Ask your server administrator which models will process your data.")
+        else state.aiServices.forEach { Text(it) }
+        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/r0kud0mukur0/burrow/blob/main/docs/PRIVACY.md"))) }) { Text("Read privacy policy") }
+        Button(onClick = model::acceptAIConsent, enabled = state.modelsLoaded && state.aiServices.isNotEmpty()) { Text("Allow AI processing") }
+        TextButton(onClick = { model.refresh() }) { Text("Refresh services") }
+        TextButton(onClick = { model.logout() }) { Text("Not now — sign out") }
     }
 }
 

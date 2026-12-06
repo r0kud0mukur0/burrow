@@ -15,6 +15,7 @@ import java.io.IOException
 
 data class UiState(
     val ready: Boolean = false, val user: JSONObject? = null, val busy: Boolean = false, val error: String? = null,
+    val aiConsentAccepted: Boolean = false, val aiServices: List<String> = emptyList(), val modelsLoaded: Boolean = false,
     val chats: List<JSONObject> = emptyList(), val projects: List<JSONObject> = emptyList(), val models: List<JSONObject> = emptyList(),
     val runs: Map<String,String> = emptyMap(), val approvals: List<JSONObject> = emptyList(), val inbox: List<JSONObject> = emptyList(),
     val chat: JSONObject? = null, val messages: List<JSONObject> = emptyList(), val queue: List<JSONObject> = emptyList(),
@@ -26,6 +27,14 @@ data class UiState(
 
 class BurrowModel(application: Application): AndroidViewModel(application) {
     private val vault = Vault(application)
+    private val consentPrefs = application.getSharedPreferences("ai-consent", android.content.Context.MODE_PRIVATE)
+    private fun aiScope(services: List<String>) = AIConsent.scope(api?.credentials?.server.orEmpty(), mutable.value.user?.text("id").orEmpty(), services)
+    fun acceptAIConsent() {
+        val current = mutable.value
+        if (current.user == null || !current.modelsLoaded || current.aiServices.isEmpty()) return
+        consentPrefs.edit().putString("scope", aiScope(current.aiServices)).apply()
+        mutable.update { it.copy(aiConsentAccepted = true) }
+    }
     private val mutable = MutableStateFlow(UiState())
     val state = mutable.asStateFlow()
     var api: Api? = null
@@ -113,7 +122,11 @@ class BurrowModel(application: Application): AndroidViewModel(application) {
         val policy = async { client.call(if (chatId == null) "v1/me/tool-approvals" else "v1/conversations/$chatId/tool-approvals") }
         val c = chats.await(); val p = projects.await(); val m = models.await(); val a = approvals.await(); val i = inbox.await(); val pol = policy.await()
         if (api !== client || version != chatListVersion) return@coroutineScope
+        val services = m.rows().map { model ->
+            listOf(model.text("group"), model.text("provider")).filter { it.isNotBlank() }.joinToString(" / ").ifEmpty { model.text("id") }
+        }.distinct().sorted()
         mutable.update { it.copy(chats = c.rows(), projects = p.rows(), models = m.rows(), approvals = a.rows(), inbox = i.rows(),
+            aiServices = services, modelsLoaded = true, aiConsentAccepted = consentPrefs.getString("scope", null) == aiScope(services),
             policy = if (it.chat?.text("id") == chatId) pol else it.policy, nextChats = c.text("next_before"), selectedModel = it.selectedModel.ifBlank { m.text("default") }) }
     }
     fun moreChats() = action { client ->

@@ -2,7 +2,31 @@ import SwiftUI
 
 /// Wording shared by the privacy page and the first-message notice.
 enum PrivacyText {
-    static let aiDisclosure = "Your messages, files and memories are sent to your Burrow server and to the AI models it's set up to use. Some of those models may be run by other companies. Your server's admin chooses them."
+    static let aiDisclosure = "Your messages, files, memories and relevant project or chat context are sent to your chosen Burrow server. AI requests share this content with the selected model's service, which may be operated by another company. Delegated tasks, automations and automatic fallback can use other services configured by your server administrator. These services process data under their own policies. Ask your administrator about retention and provider settings before sharing sensitive information."
+}
+
+struct AIConsentView: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        List {
+            Section("Your server") { Text(app.serverURL).textSelection(.enabled) }
+            Section("AI data sharing") { Text(PrivacyText.aiDisclosure) }
+            Section("Services listed by this server") {
+                if !app.modelsLoaded { Text("Loading the server's AI services…") }
+                else if app.aiServices.isEmpty { Text("No named services are available. Ask your server administrator which models will process your data.") }
+                else { ForEach(app.aiServices, id: \.self) { Text($0) } }
+            }
+            Section {
+                NavigationLink("Read privacy policy") { PrivacyView() }
+                if let error = app.lastError { Text(error).foregroundStyle(.red) }
+                Button("Allow AI processing") { app.acceptAIConsent() }
+                    .buttonStyle(HarnessActionButtonStyle(prominent: true)).disabled(!app.modelsLoaded || app.aiServices.isEmpty)
+                Button("Refresh services") { Task { await app.refresh() } }
+                Button("Not now — sign out") { Task { await app.signOut() } }
+            }
+        }
+        .navigationTitle("Before using AI")
+    }
 }
 
 /// The server operator and configured providers determine where data is processed.

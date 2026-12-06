@@ -15,11 +15,14 @@ struct HarnessApp: App {
                 if app.isSignedIn && app.needsPasswordChange {
                     NavigationStack { ChangePasswordView() }
                 } else if app.isSignedIn {
-                    ConversationListView()
+                    Group {
+                        if app.aiConsentAccepted { ConversationListView() }
+                        else { NavigationStack { AIConsentView() } }
+                    }
                         .id(app.accountKey)
                         .task { await app.refresh() }
-                        .task(id: "\(connectionLifetime.enabled)|\(app.accountKey)") {
-                            guard connectionLifetime.enabled else { return }
+                        .task(id: "\(connectionLifetime.enabled)|\(app.accountKey)|\(app.aiConsentAccepted)") {
+                            guard connectionLifetime.enabled, app.aiConsentAccepted else { return }
                             await remote.run(app: app)
                         }
                 } else {
@@ -43,10 +46,10 @@ struct HarnessApp: App {
             }
             .onReceive(NotificationCenter.default.publisher(for: .burrowDeviceShaken)) { _ in
                 // Shake on any screen: screenshot it and open Send feedback.
-                if app.isSignedIn && !app.needsPasswordChange { FeedbackCapture.present(app: app) }
+                if app.isSignedIn && !app.needsPasswordChange && app.aiConsentAccepted { FeedbackCapture.present(app: app) }
             }
             .onOpenURL { url in
-                if let id = ImportDeepLink.importId(from: url), app.isSignedIn { app.openImportId = id }
+                if let id = ImportDeepLink.importId(from: url), app.isSignedIn && app.aiConsentAccepted { app.openImportId = id }
             }
             .sheet(item: Binding(get: { app.openImportId.map(ImportRoute.init) }, set: { app.openImportId = $0?.id })) { r in
                 NavigationStack {

@@ -29,6 +29,7 @@ class ChatFlowTest {
     @Before fun prepare() {
         val context = ApplicationProvider.getApplicationContext<Application>()
         Vault(context).clear()
+        context.getSharedPreferences("ai-consent", android.content.Context.MODE_PRIVATE).edit().clear().commit()
         server = MockWebServer()
         server.dispatcher = object: Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -83,6 +84,11 @@ class ChatFlowTest {
         compose.onNodeWithText("Connection options").performScrollTo().performClick()
         compose.onNode(isToggleable()).performScrollTo().performClick()
         compose.onNodeWithText("Sign in", useUnmergedTree = true).performScrollTo().performClick()
+        compose.waitUntil(10000) { model.state.value.modelsLoaded }
+        compose.onNodeWithText("Before using AI").assertExists()
+        compose.onNodeWithText("Platform implementation").assertDoesNotExist()
+        assertTrue(sent.isEmpty())
+        compose.onNodeWithText("Allow AI processing").performScrollTo().performClick()
         compose.waitUntil(10000) { compose.onAllNodesWithText("Platform implementation").fetchSemanticsNodes().isNotEmpty() }
     }
     @Test fun archiveFromListAndRestoreFromChat() {

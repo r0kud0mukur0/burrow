@@ -14,7 +14,7 @@ android {
         applicationId = "com.example.harness"
         minSdk = 28
         targetSdk = 36
-        versionCode = 3
+        versionCode = 4
         versionName = "1.0.0"
         buildConfigField("boolean", "PUSH_CONFIGURED", pushConfigured.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
