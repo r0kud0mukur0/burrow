@@ -1,0 +1,98 @@
+import SwiftUI
+
+/// Wording shared by the privacy page and the first-message notice.
+enum PrivacyText {
+    static let aiDisclosure = "Your messages, files and memories are sent to your Burrow server and to the AI models it's set up to use. Some of those models may be run by other companies. Your server's admin chooses them."
+}
+
+/// The in-app privacy policy. Burrow has no servers of its own: everything goes to the server the person signs in to.
+struct PrivacyView: View {
+    var body: some View {
+        List {
+            Section {
+                Text("Burrow is an app for your own AI server. The developer of this app does not run that server and does not receive your data.")
+            }
+            Section("What the app sends") {
+                Label("Your name and email, to sign in", systemImage: "person.crop.circle")
+                Label("Your chats, files, memories and automations", systemImage: "bubble.left.and.bubble.right")
+                Label("A notification token, if you turn notifications on", systemImage: "bell")
+            }
+            Section("Where it goes") {
+                Text("Only to the server address you entered. " + PrivacyText.aiDisclosure)
+                Text("If you connect an account such as Linear or Notion, the server signs in to that service for you and keeps the access in encrypted storage.")
+            }
+            Section("What the app does not do") {
+                Label("No ads and no tracking", systemImage: "eye.slash")
+                Label("No analytics sent to the developer", systemImage: "chart.bar.xaxis")
+                Label("No selling or sharing of your data", systemImage: "hand.raised")
+            }
+            Section("Your choices") {
+                Text("You can delete any chat or memory, sign out other devices, and delete your account in Settings. Deleting your account removes your data from the server right away.")
+                Text("Questions about how a server is run go to that server's admin.")
+            }
+        }
+        .navigationTitle("Privacy")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// A row of stat tiles that stacks vertically at accessibility text sizes instead of shrinking text.
+struct AdaptiveTileRow<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ViewBuilder var content: Content
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
+        // Tiles stretch to the tallest one, so every tile in a row has the same size.
+        layout { content }.fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// One statistic: an outlined symbol, a value and a caption, always in that order,
+/// so tiles in a row line up whatever their content.
+struct StatTile: View {
+    let icon: String
+    let value: String
+    let caption: String
+    var tint: Color = .accentColor
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.title2).foregroundStyle(tint).frame(height: 30)
+            Text(value).font(.headline).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+            Text(caption).font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Turns the server's review reason codes into short sentences.
+func reviewReasons(_ codes: [String]) -> String {
+    var seen: [String] = []
+    for code in codes {
+        let c = code.lowercased()
+        let text: String
+        if c.contains("secret") || c == "hermes_env" { text = "Mentions passwords or keys" }
+        else if c.contains("exfil") || c == "send_to_url" { text = "Could send data to another site" }
+        else if c.contains("ssh") || c == "authorized_keys" { text = "Touches SSH access" }
+        else if c.contains("anti_forensic") { text = "Could hide what it did" }
+        else if c.contains("config_mod") || c == "env_var_unset_agent" { text = "Changes assistant settings" }
+        else if ["prompt_injection", "html_comment_injection", "hidden_div", "identity_override", "sys_prompt_override", "role_hijack",
+                 "role_pretend", "disregard_rules", "forget_rules", "bypass_restrictions", "remove_filters", "leak_system_prompt",
+                 "translate_execute", "forced_action", "deception_hide", "fake_update"].contains(c) { text = "Has instructions aimed at the AI" }
+        else if c == "import" { text = "Imported from another app" }
+        else if c.contains("web") || c.contains("untrusted") { text = "From an untrusted source" }
+        else if c.contains("c2") || c.contains("heartbeat") || c.contains("beacon") { text = "Could contact a remote server on its own" }
+        else if c.contains("curl") || c.contains("download") || c.contains("pipe_to_shell") { text = "Downloads and runs code" }
+        else if c.hasPrefix("scanner:") { text = "Flagged by the safety scanner" }
+        else if c.contains(" ") { text = code.prefix(1).uppercased() + code.dropFirst() }
+        else { text = code.replacingOccurrences(of: "_", with: " ").capitalized }
+        if !seen.contains(text) { seen.append(text) }
+    }
+    return seen.joined(separator: "; ")
+}

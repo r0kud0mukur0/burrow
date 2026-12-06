@@ -1,6 +1,6 @@
 # Burrow
 
-Burrow is a self-hosted, multi-user AI chat and coding platform. Its backend, agent orchestration, terminal client and workspace service are written in **Rust**. The web interface uses HTML, CSS and JavaScript; the native iOS app uses Swift and SwiftUI and is distributed separately. The initial native Android client uses **Kotlin and Jetpack Compose**; [build instructions and current coverage](android/README.md) include signing, Google Play internal testing and optional Firebase notifications. Android does not yet cover every iOS or web feature.
+Burrow is a self-hosted, multi-user AI chat and coding platform. Its backend, agent orchestration, terminal client and workspace service are written in **Rust**. The web interface uses HTML, CSS and JavaScript; the native iOS app uses **Swift and SwiftUI** ([source and build guide](ios/README.md)). The initial native Android client uses **Kotlin and Jetpack Compose**; [build instructions and current coverage](android/README.md) include signing, Google Play internal testing and optional Firebase notifications. Android does not yet cover every iOS or web feature.
 
 Deploy Burrow with **Docker Compose and NVIDIA OpenShell**: Compose runs the API, PostgreSQL and the OpenShell gateway, while OpenShell creates an isolated coding workspace for each account. Proxmox and an Android VM are not required. Connect a configured cloud model or a separate OpenAI-compatible model service; Burrow does not install or run the inference engine itself.
 
@@ -26,7 +26,7 @@ private/local installations update manually. See [releases and deployments](docs
 - Private projects or connected repositories, with shared chats and an editable feature/file map that records evidence and known impact.
 - Per-chat Files, Changes, Terminal, Browser and Background tasks panels, plus up to four independent web chat panes.
 - Automatic direct connection when the same server address is reachable without Cloudflare Access. Burrow account authentication remains required.
-- An iOS app distributed separately.
+- Native iOS and Android apps, with their source code in this repository.
 
 <!-- ![Burrow screenshot](docs/screenshot.png) -->
 
@@ -97,6 +97,8 @@ See the [Docker/OpenShell guide](deploy/portable/README.md) for storage, network
 - `crates/harness-provisioner/` — workspace control transport and the original Proxmox provisioner; OpenShell lifecycle integration lives in the server.
 - `crates/sandboxd/` — agent that runs inside a sandbox.
 - `crates/harness-sandbox-proto/` — shared sandbox protocol types.
+- `ios/` � SwiftUI app, share extension, Swift package and tests.
+- `android/` � Kotlin/Compose app and tests.
 - `web/` — HTML, CSS and JavaScript UI served by the Rust server.
 - `deploy/portable/` — Docker Compose, pinned images, installer and OpenShell workspace policy.
 - `deploy/` — original deployment and Postgres initialization files.
@@ -118,7 +120,11 @@ The only GitHub release so far (0.1.0, published under the earlier name "AI Harn
 
 ## Status
 
-The Docker/OpenShell deployment has passed 48 focused automated checks plus live workspace, browser, persistence and API restart checks. WhatsApp session reconnection was verified; a fresh end-to-end message/reply exchange was not part of that deployment check. See the [verification record](deploy/portable/VERIFICATION.md). Optional integrations such as APNs push and Google Meet pairing require their own setup. The iOS source is distributed separately.
+The Docker/OpenShell deployment has passed 48 focused automated checks plus live workspace, browser, persistence and API restart checks. WhatsApp session reconnection was verified; a fresh end-to-end message/reply exchange was not part of that deployment check. See the [verification record](deploy/portable/VERIFICATION.md). Optional integrations such as APNs push and Google Meet pairing require their own setup. Both native clients are included; see the [iOS build guide](ios/README.md) and [Android build guide](android/README.md).
+
+## Contributions
+
+Anyone can open a PR. Only **@r0kud0mukur0** can merge to protected `main`, after required checks pass. See [contributing](CONTRIBUTING.md).
 
 ## License
 
