@@ -151,7 +151,7 @@ Set both Access variables when the server needs a service token. Leave them unse
 
 ## iOS
 
-The Burrow iOS app is available separately. Its source is not in this repository.
+The native iOS source is in [`ios/`](../ios/README.md), alongside the [Android client](../android/README.md).
 
 1. Enter the **Server URL**, **email**, and **password** for your Burrow account.
 2. Choose the **Connection type**: **Direct**, **Cloudflare Access**, or **Tailscale**. Cloudflare Access shows the service token **Client ID** and **Client Secret** fields; Direct and Tailscale need no token.

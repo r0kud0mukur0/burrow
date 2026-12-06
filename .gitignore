@@ -3,5 +3,14 @@
 .env
 *.key
 *.pem
+*.p8
+*.p12
+*.mobileprovision
+*.jks
+*.keystore
+/ios/build/
+/ios/**/.build/
+/ios/**/xcuserdata/
+/ios/**/DerivedData/
 dist/
 .DS_Store
