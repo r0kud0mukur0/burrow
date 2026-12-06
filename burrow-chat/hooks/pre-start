@@ -13,6 +13,7 @@ if [[ -f "$DATA_DIR/postgres/PG_VERSION" ]] && { [[ ! -d "$DATA_DIR/pki" ]] || [
   exit 1
 fi
 gateway=quay.io/ai-openshell/gateway:0.1.11@sha256:bd9d96fe8c9dd178028e74a99f9212fc00098123bae238a25d340ad9426b646e
+workspace_image=ghcr.io/r0kud0mukur0/burrow-workspace:umbrel-20261206@sha256:3f608bd50b4ad2daeae93ab5a7c206e5e73af47f24b53ee661f2d67f4ef9cf15
 if [[ ! -d "$DATA_DIR/pki" ]]; then
   staging=$(mktemp -d "$DATA_DIR/.pki-XXXXXXXX")
   # Generation is atomic: never rotate a restored or existing gateway identity.
@@ -55,7 +56,7 @@ cat > "$DATA_DIR/client/openshell.toml" <<EOF
 endpoint = "https://$APP_BURROW_CHAT_GATEWAY_IP:17670"
 config_home = "/runtime"
 cli = "/usr/local/bin/openshell"
-image = "ghcr.io/r0kud0mukur0/burrow-workspace:umbrel-20261206"
+image = "$workspace_image"
 policy = "/runtime/workspace-policy.yaml"
 cpu = 2
 memory = "4Gi"
@@ -66,4 +67,4 @@ chown 1000:1000 "$DATA_DIR/app"
 chmod 400 "$DATA_DIR/keys/sealing-key"
 chown -R 0:0 "$DATA_DIR/pki" "$DATA_DIR/config" "$DATA_DIR/gateway-state"
 # Refuse installation if the published workspace image is unavailable.
-docker pull ghcr.io/r0kud0mukur0/burrow-workspace:umbrel-20261206
+docker image inspect "$workspace_image" >/dev/null 2>&1 || docker pull "$workspace_image"

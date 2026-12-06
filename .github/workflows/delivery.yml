@@ -33,6 +33,12 @@ jobs:
         run: |
           bash -n deploy/digitalocean/deploy-from-github.sh
           python3 tests/test_demo_deployment.py
+      - name: Umbrel package checks
+        run: |
+          bash -n burrow-chat/hooks/pre-start burrow-chat/hooks/postgres-init burrow-chat/exports.sh
+          python3 -m venv /tmp/burrow-package-tests
+          /tmp/burrow-package-tests/bin/pip install --disable-pip-version-check PyYAML==6.0.3
+          /tmp/burrow-package-tests/bin/python tests/umbrel_package_test.py
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build the demo image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6

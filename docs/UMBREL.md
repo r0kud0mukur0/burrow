@@ -72,5 +72,5 @@ pulls. A moving tag alone is not sufficient release validation. Main merges
 deploy only the demo; this workflow publishes images and never upgrades a private
 installation or local inference service.
 
-See the release verification report for what was actually exercised. A successful
+See the [release verification report](UMBREL-VERIFICATION.md) for what was actually exercised. A successful
 Docker Compose check is not evidence that an install was tested on Umbrel hardware.

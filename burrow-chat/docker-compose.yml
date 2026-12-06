@@ -52,7 +52,7 @@ services:
     tmpfs: [/tmp]
 
   bootstrap:
-    image: ghcr.io/r0kud0mukur0/burrow-api:umbrel-20261206
+    image: ghcr.io/r0kud0mukur0/burrow-api:umbrel-20261206@sha256:385add06d54c41c262d2cae014be8754c7c98a8797b9f1afb10e8e8a231b1ceb
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -66,7 +66,7 @@ services:
     tmpfs: [/tmp]
 
   server:
-    image: ghcr.io/r0kud0mukur0/burrow-api:umbrel-20261206
+    image: ghcr.io/r0kud0mukur0/burrow-api:umbrel-20261206@sha256:385add06d54c41c262d2cae014be8754c7c98a8797b9f1afb10e8e8a231b1ceb
     restart: on-failure
     user: "1000:1000"
     init: true

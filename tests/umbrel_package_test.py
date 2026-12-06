@@ -47,7 +47,9 @@ class UmbrelPackage(unittest.TestCase):
         text = (PACKAGE / "docker-compose.yml").read_text()
         self.assertNotIn(":latest", text)
         for image in re.findall(r"image:\s*(\S+)", text):
-            self.assertRegex(image, r":(?:pg17|0\.1\.11|umbrel-[0-9]+)(?:@sha256:[a-f0-9]{64})?$")
+            self.assertRegex(image, r":(?:pg17|0\.1\.11|umbrel-[0-9]+)@sha256:[a-f0-9]{64}$")
+        hook = (PACKAGE / "hooks/pre-start").read_text()
+        self.assertRegex(hook, r"workspace_image=ghcr\.io/[^\s]+@sha256:[a-f0-9]{64}\n")
         self.assertNotIn("PROXY_AUTH_ADD", text)
 
 
