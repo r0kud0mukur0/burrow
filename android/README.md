@@ -39,7 +39,7 @@ Keep the key and passwords in a backed-up private location, outside this reposit
 ./gradlew :app:lintRelease :app:assembleRelease :app:bundleRelease
 ```
 
-Outputs: `app/build/outputs/apk/release/app-release.apk` for direct installation, and `app/build/outputs/bundle/release/app-release.aab` for Google Play. The release application ID is `com.shinymewtwo.harness`; debug adds `.debug`. Increase `versionCode` before each new Play upload. Choose your permanent application ID before the first upload if distributing a fork.
+Outputs: `app/build/outputs/apk/release/app-release.apk` for direct installation, and `app/build/outputs/bundle/release/app-release.aab` for Google Play. The release application ID is `com.example.harness`; debug adds `.debug`. Increase `versionCode` before each new Play upload. Choose your permanent application ID before the first upload if distributing a fork.
 
 ## Google Play internal testing
 
