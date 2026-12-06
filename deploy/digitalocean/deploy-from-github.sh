@@ -57,6 +57,11 @@ for attempt in $(seq 1 40); do
     echo "Demo deployed $revision"
     # Keep bounded backups and the previous image; do not touch application volumes.
     find /var/backups/burrow-demo -maxdepth 1 -type f -name '*.pgdump' -mtime +14 -delete
+    while read -r tag; do
+      if [[ "$tag" =~ ^[0-9a-f]{40}$ && "$tag" != "$revision" ]]; then
+        docker image rm "burrow-demo:$tag" >/dev/null 2>&1 || true
+      fi
+    done < <(docker image ls burrow-demo --format '{{.Tag}}')
     exit 0
   fi
   sleep 3
