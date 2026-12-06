@@ -8,6 +8,10 @@ grep -qw landlock /sys/kernel/security/lsm || { echo 'Enable Landlock on this ho
 [[ "$DATA_DIR" =~ ^/[a-zA-Z0-9/_.-]+$ ]] || { echo 'Burrow requires an absolute data path without spaces.' >&2; exit 1; }
 [[ "${APP_BURROW_CHAT_GATEWAY_IP:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Cannot find the Docker bridge gateway.' >&2; exit 1; }
 mkdir -p "$DATA_DIR"/{app,client,keys,config,gateway-state,postgres}
+if [[ -f "$DATA_DIR/postgres/PG_VERSION" ]] && { [[ ! -d "$DATA_DIR/pki" ]] || [[ ! -s "$DATA_DIR/keys/sealing-key" ]]; }; then
+  echo 'An existing database is missing its gateway identity or sealing key. Restore the matching backup; refusing to replace keys.' >&2
+  exit 1
+fi
 gateway=quay.io/ai-openshell/gateway:0.1.11@sha256:bd9d96fe8c9dd178028e74a99f9212fc00098123bae238a25d340ad9426b646e
 if [[ ! -d "$DATA_DIR/pki" ]]; then
   staging=$(mktemp -d "$DATA_DIR/.pki-XXXXXXXX")
@@ -18,7 +22,10 @@ fi
 for file in ca.crt server/tls.crt server/tls.key client/tls.crt client/tls.key jwt/signing.pem jwt/public.pem jwt/kid; do
   test -s "$DATA_DIR/pki/$file" || { echo "Incomplete gateway identity: $file. Restore the matching backup; refusing to replace keys." >&2; exit 1; }
 done
-if [[ ! -f "$DATA_DIR/keys/sealing-key" ]]; then head -c 32 /dev/urandom > "$DATA_DIR/keys/sealing-key"; fi
+if [[ ! -f "$DATA_DIR/keys/sealing-key" ]]; then
+  head -c 32 /dev/urandom > "$DATA_DIR/keys/sealing-key.new"
+  mv "$DATA_DIR/keys/sealing-key.new" "$DATA_DIR/keys/sealing-key"
+fi
 test "$(wc -c < "$DATA_DIR/keys/sealing-key")" = 32
 client_dir="$DATA_DIR/client/openshell/gateways/https___${APP_BURROW_CHAT_GATEWAY_IP}_17670/mtls"
 mkdir -p "$client_dir"

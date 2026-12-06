@@ -34,7 +34,17 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+      - name: Refuse an existing release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/burrow-${{ matrix.target }}
+        run: |
+          if docker manifest inspect "$IMAGE:$RELEASE_TAG" >/dev/null 2>&1; then
+            echo 'This release tag already exists. Choose a new tag.' >&2
+            exit 1
+          fi
       - name: Build and publish
+        # Release tags are immutable; create a new tag for every source revision.
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .

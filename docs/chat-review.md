@@ -11,7 +11,9 @@ open until their owner validates and archives them.
 
 The server skips archived/deleted chats, archived projects, Plan chats, active or
 queued runs, unanswered approvals/questions, explicitly cancelled runs, failed
-runs that already need attention, and unchanged completed/blocked reviews. A new
+runs that already need attention, and unchanged completed/blocked reviews. A run
+that exhausted its per-turn budget can continue on the next review, within daily
+limits; its saved progress is retained. A new
 user message makes a completed or blocked chat eligible again. Stop, account and
 admin restrictions, manual tool approval, daily autonomy budgets and per-run work
 limits still apply. The worker handles chats sequentially, oldest reviewed first.

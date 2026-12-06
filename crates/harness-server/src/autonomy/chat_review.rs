@@ -27,15 +27,16 @@ pub async fn record(st: &AppState, spec: &RunSpec, args: &Value) -> anyhow::Resu
     Ok("Review outcome saved. Finish with a concise update; the owner decides when to archive.".into())
 }
 
-// Rechecked under the conversation lock at admission. A stopped/failed turn or
-// unanswered approval must never be silently restarted by a timer.
+// Rechecked under the conversation lock at admission. Stop and unresolved
+// failures require the owner; exhausted per-turn limits can continue next hour.
 const ELIGIBLE: &str = "c.owner_id=$1 AND c.origin='chat' AND NOT c.archived AND c.deleted_at IS NULL
  AND c.active_leaf IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=c.project_id AND p.archived)
  AND NOT EXISTS(SELECT 1 FROM conversation_modes m WHERE m.conversation_id=c.id AND m.mode='plan')
  AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id=c.id AND r.status IN ('running','queued'))
  AND NOT EXISTS(SELECT 1 FROM approvals a JOIN runs r ON r.id=a.run_id WHERE r.conversation_id=c.id AND a.decision IS NULL)
- AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.assistant_message_id=c.active_leaf AND r.status IN ('cancelled','failed'))
+ AND NOT EXISTS(SELECT 1 FROM approvals a JOIN runs r ON r.id=a.run_id WHERE r.assistant_message_id=c.active_leaf AND a.decision IS DISTINCT FROM 'approved')
+ AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.assistant_message_id=c.active_leaf AND (r.status='cancelled' OR (r.status='failed' AND coalesce(r.error,'') NOT LIKE 'budget exceeded:%')))
  AND NOT EXISTS(SELECT 1 FROM conversation_reviews v WHERE v.conversation_id=c.id AND v.message_id=c.active_leaf AND v.status IN ('complete','needs_owner'))";
 
 pub async fn launch(st: &AppState, s: jobs::Schedule, trigger: &str) -> anyhow::Result<Launch> {
@@ -54,7 +55,12 @@ pub async fn launch(st: &AppState, s: jobs::Schedule, trigger: &str) -> anyhow::
             let mut tx = db::tenant_tx(&state.db, s.owner_id).await?;
             let (status, report) = match result { Ok(report) => ("done",report), Err(e) => ("failed",Report {note:format!("{e:#}"),..Default::default()}) };
             jobs::finish_schedule_run(&mut tx,log,s.id,status,Some(&report.note),report.tokens,report.estimated,report.steps,report.seconds).await?;
-            tx.commit().await
+            let nudge=status=="failed" && jobs::take_nudge(&mut tx,s.id).await?;
+            tx.commit().await?;
+            if nudge {
+                inbox::deliver(&state,s.owner_id,NewItem {kind:"notice",title:"Chat review needs attention",body:"The scheduled review could not finish. Open Automations for its result. Existing chat progress is saved.",conversation_id:None,run_id:None,schedule_id:Some(s.id),import_id:None},s.notify).await?;
+            }
+            anyhow::Ok(())
         }.await;
         if let Err(error)=saved { tracing::error!(schedule_id=%s.id,%error,"saving chat review result failed"); }
     });
@@ -101,7 +107,10 @@ async fn review_all(st: &AppState, s: &jobs::Schedule) -> anyhow::Result<Report>
         report.steps=report.steps.saturating_add(outcome.steps);
         report.seconds+=outcome.seconds;
         let mut tx=db::tenant_tx(&st.db,s.owner_id).await?;
-        if outcome.status != "done" {
+        if outcome.error.as_deref().is_some_and(|e|e.starts_with("budget exceeded:")) {
+            sqlx::query("UPDATE conversation_reviews SET status='unfinished' WHERE run_id=$1 AND status<>'needs_owner'").bind(run_id).execute(&mut *tx).await?;
+        }
+        if outcome.status != "done" && !outcome.error.as_deref().is_some_and(|e|e.starts_with("budget exceeded:")) {
             // The normal run path already alerts failures. Stop means stop.
             sqlx::query("UPDATE conversation_reviews SET status='needs_owner',reason=$2 WHERE run_id=$1")
                 .bind(run_id).bind(outcome.error.as_deref().unwrap_or("Stopped by owner")).execute(&mut *tx).await?;
@@ -157,8 +166,21 @@ mod tests {
         let select=format!("SELECT c.id FROM conversations c WHERE {ELIGIBLE} ORDER BY c.id");
         let ids:Vec<Uuid>=sqlx::query_scalar(&select).bind(a).fetch_all(&mut *tx).await.unwrap();
         assert_eq!(ids,vec![ready.0]);
+        sqlx::query("UPDATE runs SET status='failed',error='budget exceeded: time' WHERE id=$1").bind(ready.2).execute(&mut *tx).await.unwrap();
+        let ids:Vec<Uuid>=sqlx::query_scalar(&select).bind(a).fetch_all(&mut *tx).await.unwrap();
+        assert_eq!(ids,vec![ready.0]);
+        let expired=db::new_id();
+        sqlx::query("INSERT INTO approvals(id,owner_id,run_id,tool,summary,decision) VALUES($1,$2,$3,'ask_user','Choose a target','expired')").bind(expired).bind(a).bind(ready.2).execute(&mut *tx).await.unwrap();
+        let ids:Vec<Uuid>=sqlx::query_scalar(&select).bind(a).fetch_all(&mut *tx).await.unwrap();
+        assert!(ids.is_empty());
+        sqlx::query("DELETE FROM approvals WHERE id=$1").bind(expired).execute(&mut *tx).await.unwrap();
         // A new owner message makes a completed review eligible again.
-        store::insert_user_message(&mut tx,a,complete.0,Some(complete.1),"One more requirement").await.unwrap();
+        let user=store::insert_user_message(&mut tx,a,complete.0,Some(complete.1),"One more requirement").await.unwrap();
+        let run=db::new_id();
+        let next=store::begin_assistant(&mut tx,a,complete.0,user.id,"selected-a",run,None).await.unwrap();
+        let ids:Vec<Uuid>=sqlx::query_scalar(&select).bind(a).fetch_all(&mut *tx).await.unwrap();
+        assert_eq!(ids,vec![ready.0]);
+        store::finish_run(&mut tx,run,next,"Working on the addition","",None,"done",None).await.unwrap();
         let ids:Vec<Uuid>=sqlx::query_scalar(&select).bind(a).fetch_all(&mut *tx).await.unwrap();
         assert_eq!(ids.len(),2);
         tx.commit().await.unwrap();
