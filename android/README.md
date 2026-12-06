@@ -39,11 +39,11 @@ Keep the key and passwords in a backed-up private location, outside this reposit
 ./gradlew :app:lintRelease :app:assembleRelease :app:bundleRelease
 ```
 
-Outputs: `app/build/outputs/apk/release/app-release.apk` for direct installation, and `app/build/outputs/bundle/release/app-release.aab` for Google Play. The release application ID is `com.example.harness`; debug adds `.debug`. Increase `versionCode` before each new Play upload. Choose your permanent application ID before the first upload if distributing a fork.
+Outputs: `app/build/outputs/apk/release/app-release.apk` for direct installation, and `app/build/outputs/bundle/release/app-release.aab` for Google Play. The release application ID is `com.shinymewtwo.harness`; debug adds `.debug`. Increase `versionCode` before each new Play upload. Choose your permanent application ID before the first upload if distributing a fork.
 
 ## Google Play internal testing
 
-The account owner must create a [Play Console developer account](https://play.google.com/console/signup), finish the requested verification and accept the terms. An account does not exist yet for this build, so it has not been published.
+The account owner must create a [Play Console developer account](https://play.google.com/console/signup), finish the requested verification and accept the terms before publishing.
 
 Create the Burrow app, configure Play App Signing, then open **Test and release → Testing → Internal testing**. Upload the signed AAB, add testers and publish the internal test. Share its opt-in link with those testers. Follow the current [Google internal testing instructions](https://support.google.com/googleplay/android-developer/answer/9845334) and any Console requirements. Provide reviewers/testers with a non-admin test account on a reachable server. Verify the privacy-policy URL and declarations before a wider release; internal testing does not imply production approval.
 
@@ -60,6 +60,32 @@ The app works without Firebase configuration; Inbox remains available while sign
 The server tests verify case-sensitive Android tokens, validation and account isolation; they do not prove Google delivery. `LivePushTest` is an opt-in check for a signed-out disposable emulator with Firebase configured and notification permission granted. It is skipped by ordinary test runs. Run it with instrumentation argument `livePush=true`; it writes a temporary private `files/live-push-ready.json` containing the device token, then waits up to 90 seconds for a real data-only FCM message. Send `owner_id` from that file, `conversation_id=test-chat`, and `inbox_id=test-delivery` to that token. The test checks notification display, route parsing, wrong-account suppression and sign-out suppression, then removes its temporary session and token file. It does not verify a physical tap or replace testing the server's full approval/failure delivery flow. Never put a server key in the test APK.
 
 ## Release checks
+
+`PhysicalReleaseTest` is an opt-in test against a real server on an unlocked
+Android device. Use a signed-out debug installation with Firebase configured and
+notification permission granted. Create a disposable, non-admin account whose
+email starts with `release-device-test-`, and create an empty chat for that account.
+This test permanently deletes that account and its data; never use a real account.
+
+Place a private `files/physical-release.json` in the debug app's sandbox with
+`disposable: true`, `server` (HTTPS URL), `email`, `password`, `owner` (user ID),
+`conversation` (chat ID), and `title` (chat title). Run the instrumentation class
+`com.shinymewtwo.harness.PhysicalReleaseTest` with `physicalRelease=true`. It writes
+`files/physical-release-ready.json` after login and push registration. A separate
+trusted sender must send a data-only FCM message to its `token`, with `owner_id`
+and `conversation_id` from the file and a unique `inbox_id`, within 90 seconds.
+Keep sender credentials outside the app and repository.
+
+The test dispatches the received notification's actual Android PendingIntent and
+checks the matching chat is displayed. It then checks cancel preserves the
+account, confirms deletion through the native UI, and checks the saved session is
+rejected. It also clears its local test state and temporary files. The external
+test runner must delete the disposable server account if the test fails before
+deletion, and verify any setup session is revoked after success. This checks the
+notification action, not a human tap in the system notification shade.
+
+Verified on a Samsung SM-A075F running Android 16 on 2026-12-06 with a real server
+and FCM delivery. This does not replace testing an optimized Play-installed build.
 
 - Run unit, emulator and lint checks; install the optimized release APK and verify startup.
 - Exercise a real server with a test account: login, messages, attachments, reconnect, cancellation, approval enforcement and sign-out.
