@@ -17,6 +17,9 @@ documentation changes do not change those application binaries.
 
 Verified:
 
+- Both GHCR packages are public and linked to the Burrow source repository.
+  Both pinned image pulls succeeded using a temporary, empty Docker credential
+  configuration. Existing image layers were cached on the verification host.
 - PostgreSQL initialization and migrations, followed by first-admin creation.
 - HTTP health and web serving, admin password login, and rejection of an
   unauthenticated account API request.
