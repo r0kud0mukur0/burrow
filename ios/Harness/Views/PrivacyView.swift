@@ -2,15 +2,39 @@ import SwiftUI
 
 /// Wording shared by the privacy page and the first-message notice.
 enum PrivacyText {
-    static let aiDisclosure = "Your messages, files and memories are sent to your Burrow server and to the AI models it's set up to use. Some of those models may be run by other companies. Your server's admin chooses them."
+    static let aiDisclosure = "Your messages, files, memories and relevant project or chat context are sent to your chosen Burrow server. AI requests share this content with the selected model's service, which may be operated by another company. Delegated tasks, automations and automatic fallback can use other services configured by your server administrator. These services process data under their own policies. Ask your administrator about retention and provider settings before sharing sensitive information."
 }
 
-/// The in-app privacy policy. Burrow has no servers of its own: everything goes to the server the person signs in to.
+struct AIConsentView: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        List {
+            Section("Your server") { Text(app.serverURL).textSelection(.enabled) }
+            Section("AI data sharing") { Text(PrivacyText.aiDisclosure) }
+            Section("Services listed by this server") {
+                if !app.modelsLoaded { Text("Loading the server's AI services…") }
+                else if app.aiServices.isEmpty { Text("No named services are available. Ask your server administrator which models will process your data.") }
+                else { ForEach(app.aiServices, id: \.self) { Text($0) } }
+            }
+            Section {
+                NavigationLink("Read privacy policy") { PrivacyView() }
+                if let error = app.lastError { Text(error).foregroundStyle(.red) }
+                Button("Allow AI processing") { app.acceptAIConsent() }
+                    .buttonStyle(HarnessActionButtonStyle(prominent: true)).disabled(!app.modelsLoaded || app.aiServices.isEmpty)
+                Button("Refresh services") { Task { await app.refresh() } }
+                Button("Not now — sign out") { Task { await app.signOut() } }
+            }
+        }
+        .navigationTitle("Before using AI")
+    }
+}
+
+/// The server operator and configured providers determine where data is processed.
 struct PrivacyView: View {
     var body: some View {
         List {
             Section {
-                Text("Burrow is an app for your own AI server. The developer of this app does not run that server and does not receive your data.")
+                Text("Burrow is a free app for connecting to a Burrow server you choose. That server's operator processes your data. If you use a developer-operated demo, the developer is also that server's operator.")
             }
             Section("What the app sends") {
                 Label("Your name and email, to sign in", systemImage: "person.crop.circle")
@@ -18,17 +42,19 @@ struct PrivacyView: View {
                 Label("A notification token, if you turn notifications on", systemImage: "bell")
             }
             Section("Where it goes") {
-                Text("Only to the server address you entered. " + PrivacyText.aiDisclosure)
+                Text(PrivacyText.aiDisclosure)
                 Text("If you connect an account such as Linear or Notion, the server signs in to that service for you and keeps the access in encrypted storage.")
+                Text("Optional notifications use Apple Push Notification service on iOS and Firebase Cloud Messaging on Android. These providers process device tokens and delivery metadata. iOS notifications may contain task titles or summaries; Android notifications use generic update text and account and conversation identifiers.")
             }
             Section("What the app does not do") {
                 Label("No ads and no tracking", systemImage: "eye.slash")
                 Label("No analytics sent to the developer", systemImage: "chart.bar.xaxis")
-                Label("No selling or sharing of your data", systemImage: "hand.raised")
+                Label("No sale of your data by the app developer", systemImage: "hand.raised")
             }
             Section("Your choices") {
-                Text("You can delete any chat or memory, sign out other devices, and delete your account in Settings. Deleting your account removes your data from the server right away.")
-                Text("Questions about how a server is run go to that server's admin.")
+                Text("You can delete chats or memories, sign out other devices, and delete your account in Settings. Ask the server's admin about backups, logs and retention after deletion.")
+                Text("Questions about how a server is run go to that server's admin. For questions about the app or this policy, use the developer contact shown in the app's store listing. Do not send passwords, keys or private chat content.")
+                Link("Full privacy policy", destination: URL(string: "https://github.com/r0kud0mukur0/burrow/blob/main/docs/PRIVACY.md")!)
             }
         }
         .navigationTitle("Privacy")

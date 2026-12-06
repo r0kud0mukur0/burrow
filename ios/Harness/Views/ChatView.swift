@@ -24,8 +24,6 @@ struct ChatView: View {
     @State private var prompts: [Prompt] = []
     @State private var promptsLoaded = false
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
-    @AppStorage("aiDisclosureAccepted") private var aiDisclosureAccepted = false
-    @State private var showAIDisclosure = false
     @State private var archiveBusy = false
     let onTitle: (String) -> Void
 
@@ -365,7 +363,7 @@ struct ChatView: View {
     }
 
     private func sendOrDisclose() {
-        guard aiDisclosureAccepted else { showAIDisclosure = true; return }
+        guard app.aiConsentAccepted else { return }
         if let c = app.client { vm.send(client: c, onTitle: onTitle) }
     }
 
@@ -433,12 +431,6 @@ struct ChatView: View {
                     .accessibilityLabel(vm.isStreaming ? "Queue message" : "Send").disabled(vm.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(vm.canSend || vm.canQueue))
                 }
             }.fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
-        }
-        .alert("Before your first message", isPresented: $showAIDisclosure) {
-            Button("Continue") { aiDisclosureAccepted = true; sendOrDisclose() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(PrivacyText.aiDisclosure)
         }
         .background(HarnessPalette.sidebar, in: RoundedRectangle(cornerRadius: 16))
             .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.12), lineWidth: 1) }
