@@ -22,6 +22,7 @@ pub struct Schedule {
     pub model: Option<String>,
     pub enabled: bool,
     pub notify: bool,
+    pub read_only: bool,
     pub max_steps: Option<i32>,
     pub max_tokens: Option<i32>,
     pub max_seconds: Option<i32>,
@@ -42,7 +43,7 @@ impl Schedule {
 }
 
 const SCHED_COLS: &str = "id, owner_id, name, kind, expr, tz, prompt, model, enabled, notify, max_steps, max_tokens, \
-    max_seconds, next_run_at, last_run_at, last_status, running_run_id, failure_streak, created_via, created_at, updated_at";
+    max_seconds, next_run_at, last_run_at, last_status, running_run_id, failure_streak, created_via, created_at, updated_at, read_only";
 
 pub struct NewSchedule<'a> {
     pub name: &'a str,
@@ -108,7 +109,7 @@ pub async fn save_schedule(tx: &mut Tx, s: &Schedule) -> sqlx::Result<Schedule> 
     };
     sqlx::query_as(&format!(
         "UPDATE schedules SET name = $2, kind = $3, expr = $4, tz = $5, prompt = $6, model = $7, enabled = $8, notify = $9,
-           max_steps = $10, max_tokens = $11, max_seconds = $12, next_run_at = $13, failure_streak = $14, updated_at = now()
+           max_steps = $10, max_tokens = $11, max_seconds = $12, next_run_at = $13, failure_streak = $14, read_only = $15, updated_at = now()
          WHERE id = $1 RETURNING {SCHED_COLS}"
     ))
     .bind(s.id)
@@ -125,6 +126,7 @@ pub async fn save_schedule(tx: &mut Tx, s: &Schedule) -> sqlx::Result<Schedule> 
     .bind(s.max_seconds)
     .bind(next)
     .bind(s.failure_streak)
+    .bind(s.read_only)
     .fetch_one(&mut **tx)
     .await
 }
@@ -390,10 +392,14 @@ pub async fn system_release_token(tx: &mut Tx, token: &str, owner: Uuid) -> sqlx
 }
 
 pub async fn upsert_device(tx: &mut Tx, owner: Uuid, token: &str, environment: &str, bundle_id: &str, label: &str) -> sqlx::Result<Device> {
+    upsert_platform_device(tx, owner, token, environment, bundle_id, label, "ios").await
+}
+
+pub async fn upsert_platform_device(tx: &mut Tx, owner: Uuid, token: &str, environment: &str, bundle_id: &str, label: &str, platform: &str) -> sqlx::Result<Device> {
     sqlx::query_as(&format!(
-        "INSERT INTO devices (id, owner_id, token, environment, bundle_id, label) VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO devices (id, owner_id, token, environment, bundle_id, label, platform) VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (token) DO UPDATE SET environment = EXCLUDED.environment, bundle_id = EXCLUDED.bundle_id,
-           label = EXCLUDED.label, last_seen_at = now(), disabled_at = NULL, last_error = NULL
+           label = EXCLUDED.label, platform = EXCLUDED.platform, last_seen_at = now(), disabled_at = NULL, last_error = NULL
          RETURNING {DEV_COLS}"
     ))
     .bind(new_id())
@@ -402,6 +408,7 @@ pub async fn upsert_device(tx: &mut Tx, owner: Uuid, token: &str, environment: &
     .bind(environment)
     .bind(bundle_id)
     .bind(label)
+    .bind(platform)
     .fetch_one(&mut **tx)
     .await
 }

@@ -326,6 +326,15 @@ async fn queued_input(state:&AppState,spec:&RunSpec,run:&RunState,dispatcher:&to
     let batch=crate::api::chat::queue::consume(state,spec).await?;let messages=batch.messages;
     if messages.is_empty() {return Ok((vec![],vec![]))}
     let mut input:Vec<_>=messages.iter().map(|m|ChatMessage::new("user",m.content.clone())).collect();
+    if messages.iter().any(|m|crate::chat_goals::command(&m.content).is_some()) {
+        let mut tx=db::tenant_tx(&state.db,spec.owner).await?;
+        let goal=crate::chat_goals::get(&mut tx,spec.conversation_id).await?;
+        tx.commit().await?;
+        input.push(ChatMessage::new("system",match goal {
+            Some(goal)=>format!("A queued /goal command has been saved. It supersedes any earlier goal. {}",crate::chat_goals::instructions(&goal)),
+            None=>"The queued /goal command cleared the saved goal. Earlier goal context no longer applies; continue the user's actual task instructions.".into(),
+        }));
+    }
     let atts:Vec<crate::rag::Attachment>=messages.iter().filter_map(|m|m.attachments.clone()).filter_map(|v|serde_json::from_value::<Vec<crate::rag::Attachment>>(v).ok()).flatten().collect();
     let extra=crate::rag::Scope::from_attachments(&atts);let scope=dispatcher.extend_rag_scope(&extra);
     let mut sources=vec![];
@@ -396,6 +405,14 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
         let mut privacy_tx=db::tenant_tx(&state.db,spec.owner).await?;
         shared=crate::project_sharing::is_shared(&mut privacy_tx,spec.conversation_id).await?;
         privacy_tx.commit().await?;
+        if spec.autonomy.kind == RunKind::Chat {
+            let mut tx = db::tenant_tx(&state.db, spec.owner).await?;
+            let goal = crate::chat_goals::get(&mut tx, spec.conversation_id).await?;
+            tx.commit().await?;
+            if let Some(goal) = goal {
+                history.insert(0, ChatMessage::new("system", crate::chat_goals::instructions(&goal)));
+            }
+        }
         let planning = {
             let mut tx=db::tenant_tx(&state.db,spec.owner).await?;
             let value=crate::chat_mode::planning(&mut tx,spec.conversation_id).await?;
@@ -424,7 +441,7 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
                 sources = augmented.sources;
             }
         }
-        if !shared {
+        if !shared && !(spec.autonomy.kind == RunKind::Job && spec.autonomy.read_only) {
         learn = crate::learning::prepare(
             &state.db,
             &state.learning,
@@ -472,7 +489,7 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
             let names = roles.iter().map(|r|format!("{}: {}",r.name,r.description)).collect::<Vec<_>>().join("; ");
             history.insert(0, ChatMessage::new("system", format!("For substantial project implementation, use the user's custom roles through delegate_agent: {names}. After a brief inspection, delegate bounded coding, review and QA tasks to the appropriate roles; do not spend the whole turn reading files yourself. Each task needs context, a concrete deliverable and verification. Use mode work for authorized edits/tests, consult for advice. Coordinate writes sequentially and inspect their results. Simple questions need no subagent. Never claim the whole platform is finished without verification.")));
         }
-        mcp_tools = if spec.tools {
+        mcp_tools = if spec.tools && !(spec.autonomy.kind == RunKind::Job && spec.autonomy.read_only) {
             mcp::run_tools(&state, spec.owner, spec.sandbox, spec.conversation_id).await
         } else {
             Default::default()
@@ -525,7 +542,12 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
                 if spec.tools && state.cfg.tools_enabled && state.sbx.sealer.is_some() {defs.push(crate::credentials::definition());}
             }
         }
-        history.insert(0,ChatMessage::new("system",crate::tool_policy::instruction(&state,spec.owner,spec.conversation_id).await?));
+        if spec.autonomy.kind == RunKind::Job && spec.autonomy.read_only {
+            anyhow::ensure!(crate::tool_policy::policy(&state).await?.enforcement != "manual",
+                "Administrator requires manual approval. Run this review interactively or ask the administrator to allow automatic reviews.");
+        } else {
+            history.insert(0,ChatMessage::new("system",crate::tool_policy::instruction(&state,spec.owner,spec.conversation_id).await?));
+        }
         let compact_prefs = compact::prefs(&state, spec.owner).await;
         if let Some(ev) = compact::prepare(
             &state,
@@ -550,7 +572,16 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
             learn.enabled=false;
             history.insert(0,ChatMessage::new("system",crate::chat_mode::INSTRUCTION));
         }
-        if spec.autonomy.read_only {
+        if spec.autonomy.read_only && spec.autonomy.kind == RunKind::Job {
+            let mut defs=tools::definitions(&state.cfg,false).as_array().cloned().unwrap_or_default();
+            defs.retain(|d| autonomy::reviews::allows(d["function"]["name"].as_str().unwrap_or("")));
+            if spec.tools { defs.push(autonomy::reviews::definition()); }
+            else { defs.retain(|d| d["function"]["name"]==crate::task_status::TOOL); }
+            tool_defs=Some(json!(defs));
+            mcp_tools=Default::default();
+            learn.enabled=false;
+            history.insert(0,ChatMessage::new("system",autonomy::reviews::INSTRUCTION));
+        } else if spec.autonomy.read_only {
             if let Some(Value::Array(defs))=&mut tool_defs {
                 defs.retain(|d| crate::task_status::consult_tool(d["function"]["name"].as_str().unwrap_or("")));
             }

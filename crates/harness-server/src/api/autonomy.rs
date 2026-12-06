@@ -64,6 +64,8 @@ pub async fn list_schedules(State(st): State<AppState>, u: AuthUser) -> ApiResul
 
 #[derive(Deserialize)]
 pub struct CreateSchedule {
+    #[serde(default)]
+    read_only: bool,
     name: String,
     kind: String,
     expr: String,
@@ -122,8 +124,9 @@ pub async fn create_schedule(
     if s.next_run_at.is_none() {
         return Err(ApiError::BadRequest("that schedule never fires in the future".into()));
     }
-    if !b.enabled {
-        s.enabled = false;
+    if !b.enabled || b.read_only {
+        s.enabled = b.enabled;
+        s.read_only = b.read_only;
         s = astore::save_schedule(&mut tx, &s).await?;
     }
     tx.commit().await?;
@@ -140,6 +143,7 @@ pub async fn get_schedule(State(st): State<AppState>, u: AuthUser, Path(id): Pat
 
 #[derive(Deserialize)]
 pub struct PatchSchedule {
+    read_only: Option<bool>,
     name: Option<String>,
     kind: Option<String>,
     expr: Option<String>,
@@ -205,6 +209,7 @@ pub async fn patch_schedule(
     if let Some(n) = b.notify {
         s.notify = n;
     }
+    if let Some(read_only) = b.read_only { s.read_only = read_only; }
     if let Some(v) = b.max_steps {
         s.max_steps = v;
     }
@@ -338,7 +343,7 @@ pub async fn list_devices(State(st): State<AppState>, u: AuthUser) -> ApiResult<
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     let d = astore::list_devices(&mut tx).await?;
     tx.commit().await?;
-    Ok(Json(json!({ "data": d, "push_configured": st.autonomy.apns.is_some() })))
+    Ok(Json(json!({ "data": d, "push_configured": st.autonomy.apns.is_some() || st.autonomy.fcm.is_some() })))
 }
 
 #[derive(Deserialize)]
@@ -356,15 +361,15 @@ pub async fn register_device(
     u: AuthUser,
     Json(b): Json<RegisterDevice>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let token = b.token.trim().to_ascii_lowercase();
-    if token.len() < 32 || token.len() > 200 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+    let platform = b.platform.as_deref().unwrap_or("ios");
+    if !["ios", "android"].contains(&platform) { return Err(ApiError::BadRequest("platform must be ios or android".into())); }
+    let token = if platform == "ios" { b.token.trim().to_ascii_lowercase() } else { b.token.trim().to_string() };
+    if platform == "android" && !autonomy::fcm::valid_token(&token) { return Err(ApiError::BadRequest("invalid FCM registration token".into())); }
+    if platform == "ios" && (token.len() < 32 || token.len() > 200 || !token.chars().all(|c| c.is_ascii_hexdigit())) {
         return Err(ApiError::BadRequest("token must be the APNs device token in hex".into()));
     }
     if b.environment != "sandbox" && b.environment != "production" {
         return Err(ApiError::BadRequest("environment must be sandbox or production".into()));
-    }
-    if b.platform.as_deref().is_some_and(|p| p != "ios") {
-        return Err(ApiError::BadRequest("platform must be ios".into()));
     }
     let bundle = b.bundle_id.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(autonomy::apns::DEFAULT_TOPIC);
     let label: String = b.label.as_deref().unwrap_or("").trim().chars().take(80).collect();
@@ -373,7 +378,7 @@ pub async fn register_device(
     astore::system_release_token(&mut sys, &token, u.user.id).await?;
     sys.commit().await?;
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
-    let d = astore::upsert_device(&mut tx, u.user.id, &token, &b.environment, bundle, &label).await?;
+    let d = astore::upsert_platform_device(&mut tx, u.user.id, &token, &b.environment, bundle, &label, platform).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!(d))))
 }
@@ -395,7 +400,7 @@ pub async fn test_push(State(st): State<AppState>, u: AuthUser) -> ApiResult<Jso
     )
     .await?;
     let (sent, failed) = inbox::push_item(&st, u.user.id, &item, None).await?;
-    Ok(Json(json!({ "item": item, "sent": sent, "failed": failed, "push_configured": st.autonomy.apns.is_some() })))
+    Ok(Json(json!({ "item": item, "sent": sent, "failed": failed, "push_configured": st.autonomy.apns.is_some() || st.autonomy.fcm.is_some() })))
 }
 
 // ---------- subagents ----------
@@ -429,7 +434,7 @@ async fn status_json(st: &AppState, user: Uuid) -> ApiResult<Value> {
     Ok(json!({
         "autonomy": ua,
         "active_runs": st.runs.active_count(user),
-        "push_configured": st.autonomy.apns.is_some(),
+        "push_configured": st.autonomy.apns.is_some() || st.autonomy.fcm.is_some(),
         "defaults": { "job": { "max_steps": s.job.max_steps, "max_tokens": s.job.max_tokens, "max_seconds": s.job.max_seconds },
                       "subagent": { "max_steps": s.subagent.max_steps, "max_tokens": s.subagent.max_tokens,
                                     "max_seconds": s.subagent.max_seconds, "parallel": s.subagent_parallel },

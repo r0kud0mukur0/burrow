@@ -51,7 +51,7 @@ async fn queued_messages_are_durable_idempotent_and_read_before_the_current_run_
     let st=at::test_state(db.clone(),engine.url.trim_start_matches("http://").parse().unwrap()).await;
     let p=create_project(&db,owner).await;let server=serve(api::router(st.clone())).await;
     let c=client(&db,owner).await;let other=client(&db,foreign).await;
-    let conv:Value=c.post(format!("{}/v1/conversations",server.url)).json(&json!({"title":"Queue test","model":"mock","project_id":p.id})).send().await.unwrap().json().await.unwrap();
+    let conv:Value=c.post(format!("{}/v1/conversations",server.url)).json(&json!({"title":"Queue test","model":"mock","project_id":p.id,"tool_approval_mode":"auto"})).send().await.unwrap().json().await.unwrap();
     let id=conv["id"].as_str().unwrap();let url=format!("{}/v1/conversations/{id}/messages",server.url);
     let first:Value=c.post(&url).json(&json!({"content":"Inspect the project","stream":false})).send().await.unwrap().json().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10),arrived.notified()).await.unwrap();
@@ -59,7 +59,7 @@ async fn queued_messages_are_durable_idempotent_and_read_before_the_current_run_
     let queued:Value=c.post(&url).header("idempotency-key",&key).json(&body).send().await.unwrap().json().await.unwrap();assert_eq!(queued["queued"],true);
     let replay:Value=c.post(&url).header("idempotency-key",&key).json(&body).send().await.unwrap().json().await.unwrap();assert_eq!(queued["queued_message"]["id"],replay["queued_message"]["id"]);
     assert_eq!(other.post(&url).json(&body).send().await.unwrap().status(),404);
-    c.post(&url).json(&json!({"content":"Keep the infrastructure map","stream":false,"queue_if_busy":true})).send().await.unwrap().error_for_status().unwrap();
+    c.post(&url).json(&json!({"content":"/goal Deliver the entire platform with web and mobile tests","stream":false,"queue_if_busy":true})).send().await.unwrap().error_for_status().unwrap();
     let removed:Value=c.post(&url).json(&json!({"content":"Discard this queued request","stream":false,"queue_if_busy":true})).send().await.unwrap().json().await.unwrap();
     let remove_url=format!("{}/v1/conversations/{id}/queue/{}",server.url,removed["queued_message"]["id"].as_str().unwrap());
     assert_eq!(other.delete(&remove_url).send().await.unwrap().status(),404);assert_eq!(c.delete(&remove_url).send().await.unwrap().status(),204);
@@ -68,8 +68,8 @@ async fn queued_messages_are_durable_idempotent_and_read_before_the_current_run_
     assert_eq!(pending["active_run_id"],first["run_id"]);
     let run=st.runs.get(first["run_id"].as_str().unwrap().parse().unwrap(),owner).unwrap();release.notify_one();
     tokio::time::timeout(Duration::from_secs(15),async {let events=run.subscribe(0);futures::pin_mut!(events);let mut read=false;while let Some(e)=events.next().await {if e.kind=="messages.steered" {read=true;assert_eq!(e.data["queue_ids"].as_array().unwrap().len(),2);}if e.is_end(){assert!(read);assert_eq!(e.data["status"],"done");break;}}}).await.unwrap();
-    let log=requests.lock().unwrap();assert_eq!(log.len(),2);let messages=log[1]["messages"].to_string();assert!(messages.contains("Save the feature map too"));assert!(messages.contains("Keep the infrastructure map"));assert!(!messages.contains("Discard this queued request"));drop(log);
-    let saved:Value=c.get(detail_url).send().await.unwrap().json().await.unwrap();assert_eq!(saved["queued_messages"],json!([]));
+    let log=requests.lock().unwrap();assert_eq!(log.len(),2);let messages=log[1]["messages"].to_string();assert!(messages.contains("Save the feature map too"));assert!(messages.contains("/goal Deliver the entire platform with web and mobile tests"));assert!(!messages.contains("Discard this queued request"));drop(log);
+    let saved:Value=c.get(detail_url).send().await.unwrap().json().await.unwrap();assert_eq!(saved["queued_messages"],json!([])); assert_eq!(saved["goal"],"Deliver the entire platform with web and mobile tests");
     let messages=saved["messages"].as_array().unwrap();assert_eq!(messages.iter().filter(|m|m["role"]=="assistant").count(),1);assert_eq!(messages.iter().filter(|m|m["role"]=="user").count(),3);assert_eq!(messages.last().unwrap()["id"],first["assistant_message_id"]);
     let answer=messages.last().unwrap();
     let progress="Checking 🛠 the project map.\n\n";

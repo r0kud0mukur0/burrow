@@ -172,10 +172,11 @@ pub async fn get_conversation(State(st): State<AppState>, u: AuthUser, Path(id):
         None=>agent::by_conversation(&mut tx,id).await?,
     };
     let pending=queue::list(&mut tx,id).await?;
+    let goal = crate::chat_goals::get(&mut tx, id).await?;
     tx.commit().await?;
     let messages = store::branch_to(&all, c.active_leaf);
     let remote = remote.map(|s| {let mut v=agent::session_json(&st,u.user.id,&s,c.title.as_deref());v["conversation_id"]=json!(id);v["active_run_id"]=json!(st.runs.active_in(u.user.id,id));v});
-    Ok(Json(json!({ "conversation": c, "messages": messages, "active_run_id": active_run, "remote": remote, "queued_messages":pending })))
+    Ok(Json(json!({ "conversation": c, "messages": messages, "active_run_id": active_run, "remote": remote, "queued_messages":pending, "goal": goal })))
 }
 
 #[derive(Deserialize)]
@@ -304,6 +305,25 @@ async fn start_reply(
     sandbox: bool,
 ) -> ApiResult<std::sync::Arc<runs::RunState>> {
     let conv = store::get_conversation(&mut tx, conversation_id).await?;
+    if created.get("queued_messages").is_none() && let Some(command) = crate::chat_goals::command(&parent.content) {
+        let content = crate::chat_goals::apply(&mut tx, owner, conversation_id, command).await?;
+        let run_id = new_id();
+        let asst = store::begin_assistant(&mut tx, owner, conversation_id, parent.id, &conv.model, run_id, idem).await?;
+        store::finish_run(&mut tx, run_id, asst, &content, "", None, "done", None).await?;
+        tx.commit().await?;
+        let run = st.runs.insert_detached(run_id, owner, conversation_id);
+        let mut created = created;
+        created["run_id"] = json!(run_id);
+        created["conversation_id"] = json!(conversation_id);
+        created["assistant_message_id"] = json!(asst);
+        created["model"] = json!(conv.model);
+        run.emit("message.created", created);
+        run.emit("message.delta", json!({"text": content}));
+        run.emit("message.completed", json!({"assistant_message_id":asst}));
+        run.emit("run.ended", json!({"status":"done"}));
+        st.events.publish(owner, "conversation.updated", json!({"conversation_id":conversation_id}));
+        return Ok(run);
+    }
     let model = model.filter(|m| !m.is_empty()).unwrap_or(&conv.model).to_string();
     let all = store::all_messages(&mut tx, conversation_id).await?;
     let branch = store::branch_to(&all, Some(parent.id));
@@ -408,6 +428,7 @@ pub async fn send_message(
     if b.content.trim().is_empty() {
         return Err(ApiError::BadRequest("content is empty".into()));
     }
+    crate::chat_goals::validate_command(&b.content, !b.attachments.is_empty())?;
     let idem = idempotency_key(&headers);
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     if let Some(k) = &idem {
@@ -457,6 +478,7 @@ pub(crate) async fn post_from_channel(
     if content.trim().is_empty() {
         return Err(ApiError::BadRequest("content is empty".into()));
     }
+    crate::chat_goals::validate_command(content, !attachments.is_empty())?;
     let mut tx = db::tenant_tx(&st.db, user.id).await?;
     sqlx::query_scalar::<_, Uuid>("SELECT id FROM conversations WHERE id=$1 AND deleted_at IS NULL FOR UPDATE")
         .bind(conversation_id)
@@ -541,6 +563,7 @@ pub async fn edit(
     if b.content.trim().is_empty() {
         return Err(ApiError::BadRequest("content is empty".into()));
     }
+    crate::chat_goals::validate_command(&b.content, false)?;
     let idem = idempotency_key(&headers);
     let mut tx = db::tenant_tx(&st.db, u.user.id).await?;
     if let Some(k) = &idem {

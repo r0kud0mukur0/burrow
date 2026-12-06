@@ -251,6 +251,32 @@ async fn device_token_moves_between_accounts() {
 }
 
 #[tokio::test]
+async fn android_push_tokens_preserve_case_and_account_isolation() {
+    let _fixtures = db::TEST_FIXTURES.read().await;
+    let Some(pool) = pool().await else { return };
+    let a = user(&pool, "android-push-a").await;
+    let b = user(&pool, "android-push-b").await;
+    let token = format!("AbCdEfGh_1234567890:{}", Uuid::now_v7());
+    let mut tx = db::tenant_tx(&pool, a).await.unwrap();
+    let device = astore::upsert_platform_device(&mut tx, a, &token, "production", "com.example.android", "Android", "android").await.unwrap();
+    assert_eq!(device.token, token);
+    assert_eq!(device.platform, "android");
+    tx.commit().await.unwrap();
+    let mut tx = db::tenant_tx(&pool, b).await.unwrap();
+    assert!(astore::list_devices(&mut tx).await.unwrap().is_empty());
+    assert!(!astore::delete_device(&mut tx, &token).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut tx = db::system_tx(&pool).await.unwrap();
+    astore::system_release_token(&mut tx, &token, b).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = db::tenant_tx(&pool, b).await.unwrap();
+    astore::upsert_platform_device(&mut tx, b, &token, "production", "com.example.android", "Android", "android").await.unwrap();
+    assert!(astore::delete_device(&mut tx, &token).await.unwrap());
+    tx.commit().await.unwrap();
+    for owner in [a,b] { sqlx::query("DELETE FROM users WHERE id=$1").bind(owner).execute(&pool).await.unwrap(); }
+}
+
+#[tokio::test]
 async fn scheduler_claims_due_jobs_once() {
     let _fixtures = db::TEST_FIXTURES.read().await;
     let Some(db) = pool().await else { return };
@@ -297,6 +323,57 @@ async fn scheduler_claims_due_jobs_once() {
 }
 
 // ---------- end to end against a mock engine ----------
+
+#[tokio::test]
+async fn scheduled_reviews_are_read_only_tenant_scoped_and_never_wait_for_approval() {
+    let _fixtures = db::TEST_FIXTURES.write().await;
+    let Some(pool) = pool().await else { return };
+    let owner = user(&pool,"review-owner").await;
+    let other = user(&pool,"review-other").await;
+    for (id,name) in [(owner,"review-owned"),(other,"review-private")] {
+        let mut tx=db::tenant_tx(&pool,id).await.unwrap();
+        sqlx::query("INSERT INTO skills(id,owner_id,name,description,body,origin) VALUES($1,$2,$3,'review fixture','body','user')")
+            .bind(db::new_id()).bind(id).bind(name).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let log=Arc::new(Mutex::new(MockLog::default()));
+    let st=test_state(pool.clone(),mock_engine(log.clone()).await).await;
+    let existing: Option<Value>=sqlx::query_scalar("SELECT value FROM server_settings WHERE key='tool_approvals'").fetch_optional(&pool).await.unwrap();
+    for (review,manual,prompt,expected) in [(true,false,"REVIEW_INVENTORY","done"),(true,true,"REVIEW_INVENTORY","failed"),(false,false,"REVIEW_MANUAL","failed")] {
+        sqlx::query("INSERT INTO server_settings(key,value) VALUES('tool_approvals',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
+            .bind(json!({"enforcement":if manual {"manual"} else {"user_choice"}})).execute(&pool).await.unwrap();
+        let mut s=make_schedule(&pool,owner,"Review QA",&when_hourly(),prompt,Some(10000)).await;
+        s.read_only=review;
+        let mut tx=db::tenant_tx(&pool,owner).await.unwrap();
+        s=astore::save_schedule(&mut tx,&s).await.unwrap();
+        assert_eq!(astore::get_schedule(&mut tx,s.id).await.unwrap().read_only,review);
+        tx.commit().await.unwrap();
+        let launch=super::scheduler::launch(&st,s,"manual").await.unwrap();
+        let id=launch.run_id.unwrap();
+        let run=st.runs.get(id,owner).unwrap();
+        let end=tokio::time::timeout(Duration::from_secs(10),run_ended(&run)).await.expect("Job must not wait for an approval");
+        assert_eq!(end["status"],expected,"{end}");
+        let mut tx=db::tenant_tx(&pool,owner).await.unwrap();
+        let approvals:i64=sqlx::query_scalar("SELECT count(*) FROM approvals WHERE run_id=$1").bind(id).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(approvals,0);
+        let uses:i32=sqlx::query_scalar("SELECT use_count FROM skills WHERE name='review-owned'").fetch_one(&mut *tx).await.unwrap();
+        if review { assert_eq!(uses,0,"Reviewing must not make unused skills appear used"); }
+        tx.commit().await.unwrap();
+        if expected=="done" {
+            let inventory=super::reviews::inventory(&st,owner,run.conversation_id,&json!({})).await.unwrap();
+            assert!(inventory.contains("review-owned") && !inventory.contains("review-private"));
+            assert!(super::reviews::inventory(&st,owner,run.conversation_id,&json!({"offset":-1})).await.is_err());
+            let requests=log.lock().unwrap();
+            let tools=requests.requests[0]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|d|d["function"]["name"]==super::reviews::TOOL));
+            assert!(tools.iter().all(|d|super::reviews::allows(d["function"]["name"].as_str().unwrap())));
+        }
+    }
+    match existing {
+        Some(v)=>{sqlx::query("UPDATE server_settings SET value=$1 WHERE key='tool_approvals'").bind(v).execute(&pool).await.unwrap();},
+        None=>{sqlx::query("DELETE FROM server_settings WHERE key='tool_approvals'").execute(&pool).await.unwrap();},
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct MockLog {
@@ -352,6 +429,12 @@ pub(crate) async fn mock_engine(log: Arc<Mutex<MockLog>>) -> SocketAddr {
                 }
                 if text.contains("LONG") {
                     return sse(content_chunks(&"x".repeat(20_000), 9_000));
+                }
+                if text.contains("REVIEW_INVENTORY") {
+                    return sse(tool_call("review_inventory", json!({})));
+                }
+                if text.contains("REVIEW_MANUAL") {
+                    return sse(tool_call("skills_list", json!({})));
                 }
                 sse(content_chunks(&format!("echo: {text}"), 30))
             }

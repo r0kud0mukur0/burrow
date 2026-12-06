@@ -197,6 +197,7 @@ export function openJobEditor({ job = null, onSaved } = {}) {
   const preview = h('p', { class: 'muted small', role: 'status' });
   const promptInput = h('textarea', { rows: '5', required: true, placeholder: 'What should Burrow do each time? For example: Check the weather in Lisbon and tell me if I need a jacket.' });
   const notify = switchControl('Notify me', true, () => {}, { help: 'Results go to Notifications and your phone.' });
+  const readOnly = switchControl('Automatic read-only review', job?.read_only === true, () => {}, { help: 'Inspect skill and project summaries and public sources automatically. Suggest changes only; no editing, installation or shell commands. Admin restrictions still apply.' });
   const maxSteps = h('input', { type: 'number', min: '1', step: '1' });
   const maxTokens = h('input', { type: 'number', min: '1', step: '1' });
   const maxSeconds = h('input', { type: 'number', min: '1', step: '1' });
@@ -205,7 +206,7 @@ export function openJobEditor({ job = null, onSaved } = {}) {
   const field = (label, node) => h('label', { class: 'field' }, h('span', { text: label }), node);
   const form = h('form', { class: 'sheet-form' },
     field('Name', nameInput), schedule.element, field('Time zone', tzInput), preview,
-    field('What should Burrow do?', promptInput), notify,
+    field('What should Burrow do?', promptInput), readOnly, notify,
     h('details', {}, h('summary', { text: 'Work limits' }), field('Max steps', maxSteps), field('Max tokens', maxTokens), field('Max seconds', maxSeconds)),
     formError, h('div', { class: 'modal-actions pair' }, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => modal.close() }), submit));
   form.addEventListener('input', () => { dirty = true; });
@@ -242,7 +243,7 @@ export function openJobEditor({ job = null, onSaved } = {}) {
     let timing;
     try { timing = schedule.get(); } catch (e) { formError.textContent = e.message; return; }
     if (!name || !prompt) { formError.textContent = 'Enter a name and what you want Burrow to do.'; return; }
-    const payload = { name, ...timing, tz: tzInput.value.trim(), prompt, notify: notify.input.checked };
+    const payload = { name, ...timing, tz: tzInput.value.trim(), prompt, notify: notify.input.checked, read_only: readOnly.input.checked };
     const budget = { max_steps: numOrNull(maxSteps.value), max_tokens: numOrNull(maxTokens.value), max_seconds: numOrNull(maxSeconds.value) };
     for (const [key, value] of Object.entries(budget)) if (job || value !== null) payload[key] = value;
     submit.disabled = true;

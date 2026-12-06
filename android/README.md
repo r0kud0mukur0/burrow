@@ -1,0 +1,68 @@
+# Burrow for Android
+
+Native Kotlin and Jetpack Compose client for the existing Burrow server. Android 9 (API 28) or later. It uses the same accounts, projects, chat models, approval policies and saved runs as web and iOS. It does not host an AI model or require a second backend.
+
+## First internal-test build
+
+Implemented: password/invitation sign-in, encrypted session storage, project/chat lists and running indicators, streamed replies and thinking, reconnect/replay, model selection, Build/Plan, per-chat Manual/Auto respecting administrator enforcement, questions and approvals, message queues with Send now/remove, file attachments, Markdown/code/tables, collapsed sources, copy/edit/regenerate, inbox, project instructions and map summaries, schedules, memory, knowledge collections, skills, custom roles, cloud connections, saved secrets, sessions and account deletion.
+
+This is an initial native client, not complete iOS feature parity. Google OAuth, WhatsApp QR setup, GitHub account setup, interactive workspace terminals/browser, full map editing, sharing controls and advanced administration still use the web app. Native Android push needs Firebase configuration. These gaps should be completed and tested before describing the app as having full platform parity.
+
+## Build and verify
+
+Install JDK 17 and Android SDK 36. Set `JAVA_HOME` and `ANDROID_HOME` (or use ignored `local.properties`). From this directory:
+
+```sh
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+# Start an Android emulator; select it explicitly if a phone is also connected.
+ANDROID_SERIAL=emulator-5554 ./gradlew :app:connectedDebugAndroidTest
+```
+
+On Windows use `gradlew.bat` and PowerShell environment variables. Tests use a local fixture server and synthetic accounts; they do not contact a production model or change production data. The instrumented flow verifies login, model retention, streaming, queuing and answering a question. Network tests cover credential-safe redirects, SSE parsing, replay, cancellation and send idempotency.
+
+The app defaults to HTTPS and refuses redirects with session/Cloudflare credentials. HTTP requires an explicit opt-in and a private/local server address. Android Keystore encrypts session and Access credentials. Passwords are not persisted; backups and device transfers are disabled. Signing files, Firebase configuration and build output are ignored by Git.
+
+## Release signing
+
+Create a private upload key with Android Studio or `keytool`, then create ignored `android/keystore.properties`:
+
+```properties
+storeFile=/absolute/private/path/upload.jks
+storePassword=YOUR_PRIVATE_PASSWORD
+keyAlias=upload
+keyPassword=YOUR_PRIVATE_PASSWORD
+```
+
+Keep the key and passwords in a backed-up private location, outside this repository. Do not send them in chat or commit them. Then:
+
+```sh
+./gradlew :app:lintRelease :app:assembleRelease :app:bundleRelease
+```
+
+Outputs: `app/build/outputs/apk/release/app-release.apk` for direct installation, and `app/build/outputs/bundle/release/app-release.aab` for Google Play. The release application ID is `com.example.harness`; debug adds `.debug`. Increase `versionCode` before each new Play upload. Choose your permanent application ID before the first upload if distributing a fork.
+
+## Google Play internal testing
+
+The account owner must create a [Play Console developer account](https://play.google.com/console/signup), finish the requested verification and accept the terms. An account does not exist yet for this build, so it has not been published.
+
+Create the Burrow app, configure Play App Signing, then open **Test and release → Testing → Internal testing**. Upload the signed AAB, add testers and publish the internal test. Share its opt-in link with those testers. Follow the current [Google internal testing instructions](https://support.google.com/googleplay/android-developer/answer/9845334) and any Console requirements. Provide reviewers/testers with a non-admin test account on a reachable server. Verify the privacy-policy URL and declarations before a wider release; internal testing does not imply production approval.
+
+## Firebase push (optional)
+
+The app works without Firebase configuration; Inbox remains available while signed in. Background task execution stays on the Burrow server. The Android process can be suspended or killed; on return the app resumes a saved stream instead of submitting a second task. It does not promise a permanent background socket.
+
+1. Create a Firebase project and register an Android app with the release application ID. Download `google-services.json` into `android/app/`. Add the `.debug` application as a second Firebase client if building debug with push. See [Firebase Android setup](https://firebase.google.com/docs/android/setup).
+2. Enable the FCM HTTP v1 API. Give a dedicated server service account only the permissions needed to send messages. Store its JSON key on the server, never in the APK or source repository. See [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api).
+3. Deploy the server code and migration `0329_android_push.sql`. Mount the service-account file read-only into the Burrow container and set `HARNESS_FCM_SERVICE_ACCOUNT_FILE` to its container path. Set `HARNESS_FCM_PACKAGE` to the release application ID. An unset variable leaves Android push disabled; Apple push remains independent.
+4. Rebuild the app with its Firebase client configuration, install it and choose **Settings → Enable notifications**. On Android 13+ grant the system permission. FCM requires compatible Google Play services.
+5. Verify an approval and a failed-chat alert while the app is in the background. Check tapping routes to the correct chat, signing out suppresses notifications, and switching accounts does not deliver the previous account's alerts. Push payloads contain identifiers and generic update text, not conversation content.
+
+Live FCM delivery cannot be validated until these accounts and credentials exist. The server tests verify case-sensitive Android tokens, validation and account isolation; they do not prove Google delivery.
+
+## Release checks
+
+- Run unit, emulator and lint checks; install the optimized release APK and verify startup.
+- Exercise a real server with a test account: login, messages, attachments, reconnect, cancellation, approval enforcement and sign-out.
+- Check both themes, large text, TalkBack, keyboard dismissal and a physical Android device.
+- Configure and test push before advertising background alerts.
+- Verify the signed AAB in Play internal testing and inspect its pre-launch report before wider distribution.

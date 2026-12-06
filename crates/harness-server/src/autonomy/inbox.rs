@@ -188,7 +188,7 @@ mod recovery_tests {
 
 /// Push one item to every active device of `owner`. Returns (sent, failed).
 pub async fn push_item(state: &AppState, owner: Uuid, item: &InboxItem, badge: Option<i64>) -> anyhow::Result<(usize, Vec<String>)> {
-    let Some(apns) = state.autonomy.apns.as_ref() else { return Ok((0, vec!["push is not configured on this server".into()])) };
+    if state.autonomy.apns.is_none() && state.autonomy.fcm.is_none() { return Ok((0, vec!["push is not configured on this server".into()])); }
     let mut tx = db::tenant_tx(&state.db, owner).await?;
     let devices = super::store::active_devices(&mut tx).await?;
     tx.commit().await?;
@@ -200,10 +200,14 @@ pub async fn push_item(state: &AppState, owner: Uuid, item: &InboxItem, badge: O
     );
     let (mut sent, mut failed) = (0, Vec::new());
     for d in devices {
-        if d.bundle_id != apns.topic() {
-            continue;
-        }
-        let res = apns.send(&d.token, d.environment == "sandbox", &payload, Some(&item.id.simple().to_string()[..32])).await;
+        let res = if d.platform == "android" {
+            let Some(fcm) = state.autonomy.fcm.as_ref().filter(|f| f.package == d.bundle_id) else { continue };
+            fcm.send(&d.token, json!({"title":"Burrow","body":"Open Burrow to view an update or action that needs your attention.",
+                "inbox_id":item.id.to_string(),"owner_id":owner.to_string(),"conversation_id":item.conversation_id.map(|id|id.to_string()).unwrap_or_default()})).await
+        } else {
+            let Some(apns) = state.autonomy.apns.as_ref().filter(|a| a.topic() == d.bundle_id) else { continue };
+            apns.send(&d.token, d.environment == "sandbox", &payload, Some(&item.id.simple().to_string()[..32])).await
+        };
         let mut tx = db::tenant_tx(&state.db, owner).await?;
         match &res {
             Delivery::Sent => {

@@ -207,6 +207,23 @@ pub async fn instruction(st: &AppState, owner: Uuid, conversation: Uuid) -> anyh
 }
 
 /// Always reload at the execution boundary: stale UI/session modes cannot override admin policy.
+pub async fn authorize_job(st: &AppState, run: &Arc<RunState>, owner: Uuid, review: bool, name: &str, args: &Value) -> anyhow::Result<()> {
+    if name == crate::task_status::TOOL { return Ok(()); }
+    // The wrapper grants no authority: each inner call returns through this boundary.
+    if !review && name == "code_mode" { return Ok(()); }
+    anyhow::ensure!(name != crate::user_questions::TOOL, "Scheduled jobs cannot wait for answers. Report the required decision with task_blocked.");
+    let policy = policy(st).await?;
+    let preferred = preference(st, owner, Some(run.conversation_id)).await?;
+    if review {
+        anyhow::ensure!(crate::autonomy::reviews::allows(name), "Tool is unavailable in a read-only review");
+        anyhow::ensure!(policy.enforcement != "manual", "Administrator requires manual approval. Run this review interactively or ask the administrator to allow automatic reviews.");
+    } else {
+        anyhow::ensure!(policy.permits(&preferred, name, args), "Scheduled job needs approval for {name}. Run it in an interactive chat or update the approval policy; no action was executed.");
+    }
+    run.emit("tool.authorized", json!({"tool":name,"mode":"auto","by":if review {"read-only review"} else {"schedule policy"}}));
+    Ok(())
+}
+
 pub async fn authorize(st: &AppState, run: &Arc<RunState>, owner: Uuid, run_id: Uuid, name: &str, args: &Value, source: &str) -> anyhow::Result<()> {
     if matches!(name, "ask_user" | "code_mode" | "task_blocked") { return Ok(()); }
     let policy = policy(st).await?;
