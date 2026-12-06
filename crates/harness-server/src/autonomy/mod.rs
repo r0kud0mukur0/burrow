@@ -8,9 +8,11 @@
 //! * [`apns`] — token-based (.p8) HTTP/2 client for Apple Push.
 
 pub mod apns;
+pub mod fcm;
 pub mod inbox;
 pub mod reservations;
 pub mod scheduler;
+pub mod reviews;
 pub mod store;
 pub mod tools;
 pub mod when;
@@ -175,6 +177,7 @@ impl Settings {
 pub struct Hub {
     pub settings: Settings,
     pub apns: Option<apns::Apns>,
+    pub fcm: Option<fcm::Fcm>,
     global_paused: AtomicBool,
 }
 
@@ -195,6 +198,10 @@ impl Hub {
                 None
             }
         };
+        let fcm = match fcm::Fcm::from_env() {
+            Ok(client) => client,
+            Err(_) => { tracing::error!("FCM disabled: check service-account file and configuration"); None }
+        };
         let paused: Option<Value> = sqlx::query_scalar("SELECT value FROM system_state WHERE key = 'estop'")
             .fetch_optional(db)
             .await?;
@@ -205,6 +212,7 @@ impl Hub {
         Ok(Arc::new(Self {
             settings,
             apns,
+            fcm,
             global_paused: AtomicBool::new(paused),
         }))
     }

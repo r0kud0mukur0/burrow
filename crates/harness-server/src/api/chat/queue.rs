@@ -40,6 +40,9 @@ pub(crate) struct Batch {pub messages:Vec<Message>,pub queue_ids:Vec<Uuid>}
 async fn take(tx:&mut Tx,owner:Uuid,conversation:Uuid,mut parent:Option<Uuid>)->ApiResult<Batch> {
     let items=list(tx,conversation).await?;let mut messages=vec![];let mut queue_ids=vec![];
     for item in items {
+        if let Some(command) = crate::chat_goals::command(&item.content) {
+            crate::chat_goals::apply(tx, owner, conversation, command).await?;
+        }
         let mut message=store::insert_user_message(tx,owner,conversation,parent,&item.content).await?;
         sqlx::query("UPDATE messages SET attachments=$2 WHERE id=$1").bind(message.id).bind(&item.attachments).execute(&mut **tx).await?;
         message.attachments=Some(item.attachments);

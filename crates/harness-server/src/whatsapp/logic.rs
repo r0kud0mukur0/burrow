@@ -51,6 +51,7 @@ Reply to (quote) one of my messages to continue the chat it came from.\n\n\
 /use <number or name> - switch the current chat\n\
 /new [project] <text> - start a new chat, optionally in a project\n\
 /status - what is linked and which chat is current\n\
+/goal [outcome] - view or save this chat's goal; /goal clear removes it\n\
 /help - this message";
 
 /// A phone number as digits only (country code first, no `+`), 6 to 15 digits.
@@ -143,6 +144,7 @@ pub fn parse(text: &str) -> Command {
         "chats" => Command::Chats((!arg.is_empty()).then(|| arg.to_string())),
         "use" => Command::Use(arg.to_string()),
         "new" => Command::New(arg.to_string()),
+        "goal" => Command::Text(if arg.is_empty() { "/goal".into() } else { format!("/goal {arg}") }),
         "" => Command::Text(t.to_string()),
         other => Command::Unknown(other.to_string()),
     }
@@ -378,6 +380,9 @@ mod tests {
         assert_eq!(parse("/new Burrow fix login"), Command::New("Burrow fix login".into()));
         assert_eq!(parse("/frobnicate x"), Command::Unknown("frobnicate".into()));
         assert_eq!(parse("hello there"), Command::Text("hello there".into()));
+        assert_eq!(parse("/goal Test web and mobile"), Command::Text("/goal Test web and mobile".into()));
+        assert_eq!(parse("/GOAL clear"), Command::Text("/goal clear".into()));
+        assert_eq!(parse("/goal"), Command::Text("/goal".into()));
         assert_eq!(parse("/ hello"), Command::Text("/ hello".into()));
         assert_eq!(parse("path /etc/hosts"), Command::Text("path /etc/hosts".into()));
     }

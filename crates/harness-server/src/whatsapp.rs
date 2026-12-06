@@ -672,7 +672,9 @@ pub async fn handle_inbound(st: &AppState, owner: Uuid, m: Inbound) -> anyhow::R
             Err(e)=>return reply(st,owner,to,&format!("I couldn't read the attachment: {e}. Please resend it or describe the relevant part."),None).await,
         }
     }
-    if m.media.is_empty() && matches!(logic::parse(&text), Command::Text(_)) {
+    let mut cmd=logic::parse(&text);
+    let goal_command=matches!(&cmd,Command::Text(t) if crate::chat_goals::command(t).is_some());
+    if m.media.is_empty() && matches!(&cmd, Command::Text(_)) && !goal_command {
         match handoff::handle(st, &user, to, &text, m.quoted_id.as_deref()).await {
             Ok(true) => return Ok(()),
             Ok(false) => {},
@@ -682,8 +684,8 @@ pub async fn handle_inbound(st: &AppState, owner: Uuid, m: Inbound) -> anyhow::R
             }
         }
     }
-    let mut cmd=logic::parse(&text);
-    if let Command::Text(ref mut t)=cmd {*t=logic::with_quote(t,quoted_text,m.quoted_id.is_some());}
+    // A quote selects the target chat, but its content must not become part of a saved goal.
+    if !goal_command && let Command::Text(ref mut t)=cmd {*t=logic::with_quote(t,quoted_text,m.quoted_id.is_some());}
     run_command(st, &user, to, cmd, m.quoted_id.as_deref(), &attachments).await
 }
 

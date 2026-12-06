@@ -1,10 +1,13 @@
 # Burrow
 
-Burrow is a self-hosted, multi-user AI chat and coding platform. Its backend, agent orchestration, terminal client and workspace service are written in **Rust**. The web interface uses HTML, CSS and JavaScript; the native iOS app uses Swift and SwiftUI and is distributed separately.
+Burrow is a self-hosted, multi-user AI chat and coding platform. Its backend, agent orchestration, terminal client and workspace service are written in **Rust**. The web interface uses HTML, CSS and JavaScript; the native iOS app uses Swift and SwiftUI and is distributed separately. The initial native Android client uses **Kotlin and Jetpack Compose**; [build instructions and current coverage](android/README.md) include signing, Google Play internal testing and optional Firebase notifications. Android does not yet cover every iOS or web feature.
 
 Deploy Burrow with **Docker Compose and NVIDIA OpenShell**: Compose runs the API, PostgreSQL and the OpenShell gateway, while OpenShell creates an isolated coding workspace for each account. Proxmox and an Android VM are not required. Connect a configured cloud model or a separate OpenAI-compatible model service; Burrow does not install or run the inference engine itself.
 
 ## Features
+
+Public changes use protected pull requests. Merges deploy the demo automatically;
+private/local installations update manually. See [releases and deployments](docs/RELEASES.md).
 
 - Email and password accounts, admin user management, optional invite codes, groups and resource grants, and per-device sessions.
 - Streaming chat with thinking, generated titles, search, regeneration, edit-as-branch, and reply resume after a disconnect.
@@ -17,6 +20,7 @@ Deploy Burrow with **Docker Compose and NVIDIA OpenShell**: Compose runs the API
 - Persistent per-account OpenShell workspaces for shell, file, terminal and browser tools, with authenticated network access. The original Proxmox backend remains available for existing installations.
 - WhatsApp messaging through QR linking to an account registered on a physical phone, with encrypted session persistence; no redroid or Google Play login is needed.
 - In-chat questions and tool approvals, per-chat Auto/Manual selection where admin policy allows, and admin-managed automatic command rules.
+- [Chat goals](docs/chat-goals.md): save the intended outcome with `/goal <outcome>`, view it with `/goal`, or remove it with `/goal clear`. Archive individual chats independently of their project.
 - A built-in web UI served by the Rust server. It uses a strict Content Security Policy and needs no build step.
 - An interactive terminal workspace: launch `burrow` to browse shared chats, projects, models, approvals and active runs. Explicit commands and JSON output remain available for scripts.
 - Private projects or connected repositories, with shared chats and an editable feature/file map that records evidence and known impact.

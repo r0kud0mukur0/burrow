@@ -1,0 +1,83 @@
+name: Public checks and demo
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delivery-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Public checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Web unit tests
+        run: node --test tests/web/*.test.mjs
+      - name: Deployment script checks
+        run: |
+          bash -n deploy/digitalocean/deploy-from-github.sh
+          python3 tests/test_demo_deployment.py
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build the demo image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: crates/harness-server/Dockerfile
+          tags: burrow-demo:${{ github.sha }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=docker,dest=/tmp/burrow-demo.tar
+          cache-from: type=gha,scope=demo
+          cache-to: type=gha,mode=max,scope=demo
+      - name: Keep the exact checked image for deployment
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demo-image
+          path: /tmp/burrow-demo.tar
+          retention-days: 1
+          compression-level: 0
+
+  demo:
+    name: Deploy demo
+    needs: checks
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: demo
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: demo-image
+          path: image
+      - name: Deploy checked image to demo only
+        env:
+          DEMO_HOST: ${{ secrets.DEMO_HOST }}
+          DEMO_SSH_KEY: ${{ secrets.DEMO_SSH_KEY }}
+          DEMO_KNOWN_HOSTS: ${{ secrets.DEMO_KNOWN_HOSTS }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$DEMO_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEMO_SSH_KEY" > ~/.ssh/demo
+          printf '%s\n' "$DEMO_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          trap 'rm -f ~/.ssh/demo' EXIT
+          gzip -c image/burrow-demo.tar | ssh -T -i ~/.ssh/demo -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ServerAliveInterval=30 "root@$DEMO_HOST" "deploy $REVISION"

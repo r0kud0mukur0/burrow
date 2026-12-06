@@ -117,7 +117,8 @@ impl Dispatch {
         let name = call.name.as_str();
         if let Some(error) = self.failure() { bail!("{error}"); }
         ensure!(self.allowed.contains(name), "tool {name:?} was not advertised for this run");
-        ensure!(!self.spec.autonomy.read_only || crate::task_status::consult_tool(name),"Consult roles have read-only file access; this action is unavailable");
+        let job = self.spec.autonomy.kind == autonomy::RunKind::Job;
+        ensure!(!self.spec.autonomy.read_only || if job { autonomy::reviews::allows(name) } else { crate::task_status::consult_tool(name) },"This action is unavailable in a read-only run");
         ensure!(call.arguments.is_object(), "tool arguments must be a JSON object");
         if call.parent.is_some() {
             ensure!(name != "code_mode", "recursive CodeMode is not allowed");
@@ -128,7 +129,14 @@ impl Dispatch {
         }
         if let Some(ctx)=&self.spec.project { drop(crate::projects::execution::lease(&self.state.db,self.spec.owner,ctx).await?); }
         let source = if self.spec.remote.is_some() { "connected computer" } else { "Burrow" };
-        crate::tool_policy::authorize(&self.state, &self.run, self.spec.owner, self.spec.run_id, name, &call.arguments, source).await?;
+        if job {
+            if let Err(error) = crate::tool_policy::authorize_job(&self.state, &self.run, self.spec.owner, self.spec.autonomy.read_only, name, &call.arguments).await {
+                *self.fatal.lock().unwrap() = Some(format!("{}{}",crate::task_status::PREFIX,error));
+                return Err(error);
+            }
+        } else {
+            crate::tool_policy::authorize(&self.state, &self.run, self.spec.owner, self.spec.run_id, name, &call.arguments, source).await?;
+        }
         ensure!(!cancel.is_cancelled(), "call cancelled before execution");
         approvals::POLICY_AUTHORIZED.scope((self.spec.owner,self.spec.run_id), self.execute_authorized(call,cancel)).await
     }
@@ -147,7 +155,10 @@ impl Dispatch {
         let args = call.arguments.to_string();
         let remote = self.spec.remote.as_ref().filter(|_| agent::is_agent_tool(name));
         let rag_scope=self.rag_scope.lock().unwrap().clone();
-        let result = if name == crate::task_status::TOOL {
+        let result = if name == autonomy::reviews::TOOL {
+            ensure!(self.spec.autonomy.kind == autonomy::RunKind::Job && self.spec.autonomy.read_only, "Review inventory is only available to read-only jobs");
+            Ok(ToolOutput { text: autonomy::reviews::inventory(&self.state,self.spec.owner,self.spec.conversation_id,&call.arguments).await?, sources: vec![] })
+        } else if name == crate::task_status::TOOL {
             let reason=crate::task_status::reason(&call.arguments)?;
             *self.fatal.lock().unwrap()=Some(reason.clone());
             Ok(ToolOutput{text:reason,sources:vec![]})

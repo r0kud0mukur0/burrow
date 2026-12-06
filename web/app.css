@@ -347,7 +347,7 @@ p, .answer { text-wrap: pretty; }
   .copy-feedback[data-copied] .copy-idle { filter: blur(3px); transform: scale(.9); }
   .copy-feedback[data-copied] .copy-done { filter: blur(0); transform: scale(1); }
 }
-.code-block pre { margin: 0; padding: 12px 14px; overflow-x: auto; overscroll-behavior-x: contain; }
+.code-block pre { margin: 0; padding: 12px 14px; max-block-size: 24rem; overflow: auto; overscroll-behavior: contain; }
 .code-block code { font-family: var(--mono); line-height: 1.5; white-space: pre; }
 .table-wrap { margin: 14px 0; overflow-x: auto; overscroll-behavior-x: contain; }
 .answer table { width: 100%; border-collapse: collapse; font-size: 0.875rem; font-variant-numeric: tabular-nums; }

@@ -1,4 +1,5 @@
 mod chat_mode;
+mod chat_goals;
 mod browser;
 mod access;
 mod accounts;

@@ -1,16 +1,16 @@
-# Burrow iOS App Privacy Policy
+# Burrow Mobile App Privacy Policy
 
-**Effective date: 1 December 2026**
+**Effective date: 6 December 2026**
 
-This policy applies to the Burrow iOS app.
+This policy applies to the Burrow iOS and Android apps.
 
 ## Data collection by the app developer
 
-The app developer collects no data. The app has no analytics, no tracking, and no third-party SDKs. It does not send usage data, diagnostics, advertising identifiers, or account information to the app developer.
+The app developer does not operate a central collection service. The app has no advertising or analytics. Android includes Firebase Cloud Messaging for optional push notifications, as described below.
 
 ## Your chosen server
 
-The app connects only to the Burrow server URL that you enter. It does not connect to a server operated by the app developer.
+The app sends your chat content to the Burrow server URL that you enter. Optional notifications also connect to the platform's push service.
 
 Your account details, conversations, messages, files, settings, and related app data are processed and stored by that server. The server is operated by its administrator, not by the app developer. The administrator controls that server's hosting, security, logs, backups, retention, and access to stored data. Contact the server administrator for information about those practices.
 
@@ -26,11 +26,15 @@ If you connect an account such as Linear or Notion, you sign in on that service'
 
 ## Sign-in options
 
-You can sign in with an email and password, or with Sign in with Apple or Google when your server offers them. With Sign in with Apple you can choose to hide your email address; the server then sees only Apple's relay address. Deleting your account also revokes the server's Sign in with Apple link when the server is set up to do so.
+You can sign in with an email and password. iOS also offers Sign in with Apple or Google when your server supports them. With Sign in with Apple you can choose to hide your email address; the server then sees only Apple's relay address. Deleting your account also revokes the server's Sign in with Apple link when the server is set up to do so. The initial Android version uses password/invitation sign-in.
 
 ## Credentials
 
-The app stores credentials and authentication secrets in the device Keychain. This includes Burrow session credentials and, when configured, Cloudflare Access service-token credentials. Protect access to your device and its Keychain.
+The iOS app stores credentials in Keychain. Android encrypts session and Cloudflare Access credentials using Android Keystore and excludes them from cloud backup and device transfer. Android does not persist your password. Protect access to your device.
+
+## Notifications
+
+When configured and enabled, iOS uses Apple Push Notification service and Android uses Google Firebase Cloud Messaging. Your chosen server stores a device token to deliver updates. Push providers process that token and delivery metadata. Android pushes carry account, inbox and conversation identifiers and generic update text, not chat content. Turn notifications off in system settings; sign-out removes the app's local notification account association. Firebase analytics and automatic messaging initialization are disabled; Android registers push only after sign-in and notification permission.
 
 ## Account deletion
 

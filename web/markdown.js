@@ -1,6 +1,7 @@
 // Small, safe Markdown renderer. Escape HTML first, then add the small subset
 // of Markdown the chat needs. Model output is untrusted; never trust a URL.
 import { copyFeedbackMarkup } from './copy-feedback.js';
+import { presentCode } from './code-presentation.js';
 
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -42,7 +43,7 @@ function codeBlock(code, lang) {
   const label = escapeHtml(lang || 'text');
   return `<div class="code-block"><div class="code-head"><span class="code-lang">${label}</span>` +
     `<button class="code-copy copy-feedback" type="button" data-action="copy-code" aria-label="Copy code">${copyFeedbackMarkup}</button></div>` +
-    `<pre><code>${escapeHtml(code)}</code></pre></div>`;
+    `<pre tabindex="0" aria-label="${label} code"><code>${escapeHtml(code)}</code></pre></div>`;
 }
 
 function splitRow(line) {
@@ -148,7 +149,7 @@ function startsBlock(lines, i) {
 }
 
 export function renderMarkdown(source) {
-  const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const lines = presentCode(source).split('\n');
   const out = [];
   let i = 0;
 

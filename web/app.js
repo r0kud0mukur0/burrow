@@ -158,6 +158,7 @@ const slash = new SlashPrompts({
     { command: 'model', title: 'Choose your model', action: () => chat.openModelPicker() },
     { command: 'notes', title: 'Quick notes', action: () => panels.open('notes') },
     { command: 'automations', title: 'Scheduled work', action: () => router.go('#/automations') },
+    { command: 'goal', title: 'Save the end result for this chat', content: '/goal ' },
     { command: 'memory', title: 'What Burrow remembers', action: () => router.go('#/memory') },
     { command: 'integrations', title: 'Connect your apps', action: () => router.go('#/integrations') },
     { command: 'notifications', title: 'Notifications', action: () => openNotifications() },
