@@ -588,6 +588,10 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
             history.insert(0,ChatMessage::new("system","You are a read-only consultant. Inspect the project using read_file and list_files; you have no shell, editing, credential, messaging or delegation tools. Ask the parent to supply any missing evidence. Report a blocker with task_blocked when the requested deliverable cannot be completed with these capabilities."));
         }
         history.insert(0,ChatMessage::new("system","The execution tools advertised by Burrow are authoritative. Subscription CLI filesystem restrictions apply only to the model process, not to Burrow's remote workspace tools. Use supplied tools to inspect and perform authorized work. If you cannot complete the task, call task_blocked with the specific blocker and required next action before ending. A blocked response is not successful completion. Burrow will notify the user through their configured attention channels, including WhatsApp; do not claim delivery yourself. Use ask_user for a question and continue after the answer."));
+        if spec.created["chat_review"] == true {
+            if let Some(Value::Array(defs)) = &mut tool_defs { defs.push(autonomy::chat_review::definition()); }
+            history.insert(0, ChatMessage::new("system", autonomy::chat_review::INSTRUCTION));
+        }
         anyhow::Ok(())
     };
     tokio::select! {

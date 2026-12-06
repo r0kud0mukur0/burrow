@@ -23,6 +23,7 @@ pub struct Schedule {
     pub enabled: bool,
     pub notify: bool,
     pub read_only: bool,
+    pub chat_review: bool,
     pub max_steps: Option<i32>,
     pub max_tokens: Option<i32>,
     pub max_seconds: Option<i32>,
@@ -43,7 +44,7 @@ impl Schedule {
 }
 
 const SCHED_COLS: &str = "id, owner_id, name, kind, expr, tz, prompt, model, enabled, notify, max_steps, max_tokens, \
-    max_seconds, next_run_at, last_run_at, last_status, running_run_id, failure_streak, created_via, created_at, updated_at, read_only";
+    max_seconds, next_run_at, last_run_at, last_status, running_run_id, failure_streak, created_via, created_at, updated_at, read_only, chat_review";
 
 pub struct NewSchedule<'a> {
     pub name: &'a str,
@@ -109,7 +110,7 @@ pub async fn save_schedule(tx: &mut Tx, s: &Schedule) -> sqlx::Result<Schedule> 
     };
     sqlx::query_as(&format!(
         "UPDATE schedules SET name = $2, kind = $3, expr = $4, tz = $5, prompt = $6, model = $7, enabled = $8, notify = $9,
-           max_steps = $10, max_tokens = $11, max_seconds = $12, next_run_at = $13, failure_streak = $14, read_only = $15, updated_at = now()
+           max_steps = $10, max_tokens = $11, max_seconds = $12, next_run_at = $13, failure_streak = $14, read_only = $15, chat_review = $16, updated_at = now()
          WHERE id = $1 RETURNING {SCHED_COLS}"
     ))
     .bind(s.id)
@@ -127,6 +128,7 @@ pub async fn save_schedule(tx: &mut Tx, s: &Schedule) -> sqlx::Result<Schedule> 
     .bind(next)
     .bind(s.failure_streak)
     .bind(s.read_only)
+    .bind(s.chat_review)
     .fetch_one(&mut **tx)
     .await
 }

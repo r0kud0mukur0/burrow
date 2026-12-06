@@ -34,6 +34,16 @@ const server = http.createServer(async (req, res) => {
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
       await page.getByRole('button',{name:'Save',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('[role="dialog"]'));
       assert.equal(saves.at(-1).read_only,true);
+      await page.evaluate(()=>openEditor(true));
+      const chatReview=page.getByRole('switch',{name:'Review unarchived chats'});
+      await chatReview.focus();await page.keyboard.press('Space');
+      assert(await chatReview.isChecked());
+      assert(await choice.isDisabled());
+      assert(!await choice.isChecked());
+      assert(await page.getByRole('textbox',{name:'What should Burrow do?'}).isDisabled());
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+      await page.getByRole('button',{name:'Save',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('[role="dialog"]'));
+      assert.equal(saves.at(-1).chat_review,true);assert.equal(saves.at(-1).read_only,false);
     }
     await page.evaluate(()=>openNew());assert(!await page.getByRole('switch',{name:'Automatic read-only review'}).isChecked());
     if (process.env.REVIEW_SCREENSHOT) {

@@ -13,6 +13,7 @@ pub mod inbox;
 pub mod reservations;
 pub mod scheduler;
 pub mod reviews;
+pub mod chat_review;
 pub mod store;
 pub mod tools;
 pub mod when;

@@ -65,6 +65,8 @@ pub async fn list_schedules(State(st): State<AppState>, u: AuthUser) -> ApiResul
 #[derive(Deserialize)]
 pub struct CreateSchedule {
     #[serde(default)]
+    chat_review: bool,
+    #[serde(default)]
     read_only: bool,
     name: String,
     kind: String,
@@ -97,6 +99,8 @@ pub async fn create_schedule(
         return Err(ApiError::BadRequest("prompt must be 1-20000 characters".into()));
     }
     check_budget(b.max_steps, b.max_tokens, b.max_seconds)?;
+    if b.chat_review && b.read_only { return Err(ApiError::BadRequest("Chat continuation and read-only skill review are separate modes".into())); }
+    if b.chat_review && !matches!(b.kind.as_str(), "interval" | "cron") { return Err(ApiError::BadRequest("Chat review requires a repeating interval or cron schedule".into())); }
     let kind: Kind = b.kind.parse().map_err(bad)?;
     let tz = b.tz.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&st.autonomy.settings.default_tz);
     let when = When::new(kind, &b.expr, tz, Utc::now()).map_err(bad)?;
@@ -124,9 +128,10 @@ pub async fn create_schedule(
     if s.next_run_at.is_none() {
         return Err(ApiError::BadRequest("that schedule never fires in the future".into()));
     }
-    if !b.enabled || b.read_only {
+    if !b.enabled || b.read_only || b.chat_review {
         s.enabled = b.enabled;
         s.read_only = b.read_only;
+        s.chat_review = b.chat_review;
         s = astore::save_schedule(&mut tx, &s).await?;
     }
     tx.commit().await?;
@@ -143,6 +148,7 @@ pub async fn get_schedule(State(st): State<AppState>, u: AuthUser, Path(id): Pat
 
 #[derive(Deserialize)]
 pub struct PatchSchedule {
+    chat_review: Option<bool>,
     read_only: Option<bool>,
     name: Option<String>,
     kind: Option<String>,
@@ -210,6 +216,7 @@ pub async fn patch_schedule(
         s.notify = n;
     }
     if let Some(read_only) = b.read_only { s.read_only = read_only; }
+    if let Some(review) = b.chat_review { s.chat_review = review; }
     if let Some(v) = b.max_steps {
         s.max_steps = v;
     }
@@ -220,6 +227,8 @@ pub async fn patch_schedule(
         s.max_seconds = v;
     }
     check_budget(s.max_steps, s.max_tokens, s.max_seconds)?;
+    if s.chat_review && s.read_only { return Err(ApiError::BadRequest("Chat continuation and read-only skill review are separate modes".into())); }
+    if s.chat_review && !matches!(s.kind.as_str(), "interval" | "cron") { return Err(ApiError::BadRequest("Chat review requires a repeating interval or cron schedule".into())); }
     let s = astore::save_schedule(&mut tx, &s).await?;
     tx.commit().await?;
     Ok(Json(schedule_json(&s)))

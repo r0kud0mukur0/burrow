@@ -132,6 +132,7 @@ pub async fn launch(state: &AppState, s: Schedule, trigger: &str) -> anyhow::Res
 }
 
 async fn launch_owned(state: &AppState, s: Schedule, trigger: &str) -> anyhow::Result<Launch> {
+    if s.chat_review { return super::chat_review::launch(state, s, trigger).await; }
     let owner = s.owner_id;
     let Some(sandbox) = account(state, owner).await? else {
         return Ok(Launch::skipped("account is disabled".into()));

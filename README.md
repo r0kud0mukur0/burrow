@@ -6,6 +6,9 @@ Deploy Burrow with **Docker Compose and NVIDIA OpenShell**: Compose runs the API
 
 ## Features
 
+Optional: install the [Umbrel community app](docs/UMBREL.md) on Intel/AMD hardware.
+It includes OpenShell and requires trusting its gateway with host Docker access.
+
 Public changes use protected pull requests. Merges deploy the demo automatically;
 private/local installations update manually. See [releases and deployments](docs/RELEASES.md).
 
@@ -21,6 +24,7 @@ private/local installations update manually. See [releases and deployments](docs
 - WhatsApp messaging through QR linking to an account registered on a physical phone, with encrypted session persistence; no redroid or Google Play login is needed.
 - In-chat questions and tool approvals, per-chat Auto/Manual selection where admin policy allows, and admin-managed automatic command rules.
 - [Chat goals](docs/chat-goals.md): save the intended outcome with `/goal <outcome>`, view it with `/goal`, or remove it with `/goal clear`. Archive individual chats independently of their project.
+- [Hourly chat review](docs/chat-review.md): continue authorized unfinished work in unarchived chats using their selected models, ask for owner decisions, and leave completed tasks open for validation.
 - A built-in web UI served by the Rust server. It uses a strict Content Security Policy and needs no build step.
 - An interactive terminal workspace: launch `burrow` to browse shared chats, projects, models, approvals and active runs. Explicit commands and JSON output remain available for scripts.
 - Private projects or connected repositories, with shared chats and an editable feature/file map that records evidence and known impact.

@@ -1,0 +1,99 @@
+services:
+  app_proxy:
+    environment:
+      APP_HOST: burrow-chat_server_1
+      APP_PORT: 3100
+      # Burrow bearer/session authentication protects mobile API requests.
+      PROXY_AUTH_WHITELIST: /v1/*,/healthz
+
+  postgres:
+    image: pgvector/pgvector:pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+    restart: on-failure
+    environment:
+      POSTGRES_PASSWORD: ${APP_BURROW_CHAT_POSTGRES_PASSWORD}
+      HARNESS_DB_PASSWORD: ${APP_BURROW_CHAT_DATABASE_PASSWORD}
+    volumes:
+      - ${APP_DATA_DIR}/data/postgres:/var/lib/postgresql/data
+      - ${APP_DATA_DIR}/hooks/postgres-init:/docker-entrypoint-initdb.d/10-burrow.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  gateway:
+    image: quay.io/ai-openshell/gateway:0.1.11@sha256:bd9d96fe8c9dd178028e74a99f9212fc00098123bae238a25d340ad9426b646e
+    restart: on-failure
+    user: "0:0"
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      XDG_STATE_HOME: ${APP_BURROW_CHAT_DATA}/gateway-state
+    command:
+      - --config
+      - ${APP_BURROW_CHAT_DATA}/config/gateway.toml
+      - --bind-address
+      - ${APP_BURROW_CHAT_GATEWAY_IP}
+      - --tls-cert
+      - ${APP_BURROW_CHAT_DATA}/pki/server/tls.crt
+      - --tls-key
+      - ${APP_BURROW_CHAT_DATA}/pki/server/tls.key
+      - --tls-client-ca
+      - ${APP_BURROW_CHAT_DATA}/pki/ca.crt
+      - --db-url
+      - sqlite://${APP_BURROW_CHAT_DATA}/gateway-state/gateway.db?mode=rwc
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${APP_DATA_DIR}/data/config:${APP_BURROW_CHAT_DATA}/config:ro
+      - ${APP_DATA_DIR}/data/pki:${APP_BURROW_CHAT_DATA}/pki:ro
+      - ${APP_DATA_DIR}/data/gateway-state:${APP_BURROW_CHAT_DATA}/gateway-state
+    tmpfs: [/tmp]
+
+  bootstrap:
+    image: ghcr.io/r0kud0mukur0/burrow-api:umbrel-20261206@sha256:385add06d54c41c262d2cae014be8754c7c98a8797b9f1afb10e8e8a231b1ceb
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://harness:${APP_BURROW_CHAT_DATABASE_PASSWORD}@burrow-chat_postgres_1:5432/harness
+      HARNESS_ADMIN_PASSWORD: ${APP_PASSWORD}
+    command: [create-admin, --email, admin@burrow.local, --name, Admin, --if-empty]
+    tmpfs: [/tmp]
+
+  server:
+    image: ghcr.io/r0kud0mukur0/burrow-api:umbrel-20261206@sha256:385add06d54c41c262d2cae014be8754c7c98a8797b9f1afb10e8e8a231b1ceb
+    restart: on-failure
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      bootstrap: { condition: service_completed_successfully }
+      gateway: { condition: service_started }
+    environment:
+      DATABASE_URL: postgres://harness:${APP_BURROW_CHAT_DATABASE_PASSWORD}@burrow-chat_postgres_1:5432/harness
+      HARNESS_ALLOW_NO_ACCESS: "1"
+      HARNESS_WORKSPACE_BACKEND: openshell
+      HARNESS_PROVISIONER_CONFIG: /runtime/openshell.toml
+      HARNESS_SANDBOX_USERS: admins
+      HARNESS_SECRETS_KEY_FILE: /keys/sealing-key
+      HARNESS_DATA_DIR: /data/rag
+      HARNESS_EGRESS_LISTEN: 0.0.0.0:3128
+      HARNESS_EGRESS_PROXY_URL: http://host.openshell.internal:3128
+      HARNESS_EGRESS_MODE: allowlist
+      ENGINE_BASE_URL: http://host.docker.internal:11434/v1
+      RUST_LOG: harness=info
+    extra_hosts: [host.docker.internal:host-gateway]
+    volumes:
+      - ${APP_DATA_DIR}/data/app:/data
+      - ${APP_DATA_DIR}/data/client:/runtime:ro
+      - ${APP_DATA_DIR}/data/keys:/keys:ro
+    tmpfs: [/tmp]
+    ports:
+      - "127.0.0.1:3128:3128"
