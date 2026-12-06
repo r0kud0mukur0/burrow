@@ -1,0 +1,23 @@
+[package]
+name = "inference-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Authenticating OpenAI-compatible front door for local inference engines (ds4, oMLX)"
+
+[workspace]
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+bytes = "1"
+subtle = "2"
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

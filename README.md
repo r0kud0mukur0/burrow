@@ -71,6 +71,7 @@ See the [Docker/OpenShell guide](deploy/portable/README.md) for storage, network
 
 - [Docker and NVIDIA OpenShell deployment](deploy/portable/README.md): installation, security, persistent storage, backups and migration.
 - [Deployment verification](deploy/portable/VERIFICATION.md): tested behavior and remaining limitations.
+- [Optional local inference gateway](deploy/local-gateway/README.md): authentication and accurate model names when an admin switches a single-slot local engine.
 - [User guide](docs/USER_GUIDE.md): using Burrow day to day on the web, iPhone and CLI.
 - [Self-hosting and configuration](docs/SELF_HOSTING.md): Docker Compose install, engines, configuration reference, backups.
 - [Deploying on Proxmox VE](docs/DEPLOY_PROXMOX.md): a step-by-step home-server install in a VM, with optional sandboxes.

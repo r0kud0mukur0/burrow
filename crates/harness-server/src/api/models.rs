@@ -33,7 +33,13 @@ pub async fn models(State(st): State<AppState>, u: AuthUser, Query(q): Query<Mod
     let cli = st.cfg.tools_enabled && crate::sandbox_cfg::sandbox_allowed(&st, &u.user).await;
     // Cloud models from the user's own API connections answer without the engine too.
     let cloud = crate::cloud_api::picker_entries(&st, u.user.id).await;
-    let account = cli || !cloud.is_empty();
+    let subscriptions = if cli {
+        crate::provider_auth::available_chat_entries(&st, &u).await.unwrap_or_else(|e| {
+            tracing::warn!("checking subscription sign-ins: {e}");
+            vec![]
+        })
+    } else { vec![] };
+    let account = !subscriptions.is_empty() || !cloud.is_empty();
     // With a configured list (or the CLI models) the picker still works while the engine is unreachable.
     let mut engine_down = None;
     let provider = match st.engine.models().await {
@@ -53,14 +59,11 @@ pub async fn models(State(st): State<AppState>, u: AuthUser, Query(q): Query<Mod
         data.clear();
     }
     let mut default = model_catalog::pick_default(&data, engine_default.as_deref(), source);
-    if cli {
-        let accounts = crate::provider_bridge::all_accounts(&st, u.user.id).await.unwrap_or_default();
-        data.extend(crate::provider_bridge::chat_entries(std::env::var("HARNESS_ACCOUNT_MODELS").ok().as_deref(), &accounts));
-        if default.is_none() || engine_down.is_some() {
-            default = Some("claude".to_string());
-        }
+    if default.is_none() || engine_down.is_some() {
+        default = subscriptions.first().and_then(|m| m["id"].as_str()).map(str::to_string);
     }
-    if (default.is_none() || (engine_down.is_some() && !cli)) && !cloud.is_empty() {
+    data.extend(subscriptions);
+    if default.is_none() && !cloud.is_empty() {
         default = cloud[0]["id"].as_str().map(str::to_string);
     }
     data.extend(cloud);

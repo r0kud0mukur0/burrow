@@ -232,8 +232,7 @@ if $T has-session -t {session} 2>/dev/null; then echo '__LOGIN_SCREEN__'; $T cap
         .collect::<Vec<_>>()
         .join("\n");
     let detail = clean(&detail);
-    let lower = detail.to_lowercase();
-    let signed_in = code == 0 && !lower.contains("not logged in") && !lower.contains("not signed in") && !lower.contains("\"loggedin\": false") && !lower.contains("\"loggedin\":false");
+    let signed_in = signed_in_status(code, &detail);
     // A finished sign-in can leave its screen open ("Press Enter to continue").
     // Once the CLI reports signed in and the screen says so, close it, so clients
     // see the sign-in as done rather than still in progress.
@@ -257,6 +256,63 @@ if $T has-session -t {session} 2>/dev/null; then echo '__LOGIN_SCREEN__'; $T cap
 
 async fn state(h: &harness_provisioner::SandboxHandle, a: &Acct) -> ApiResult<Json<Value>> {
     Ok(Json(provider_state(h, a).await.map_err(|e| ApiError::Upstream(e.to_string()))?))
+}
+
+/// Offer subscriptions with a verified sign-in, not merely an installed CLI.
+/// Keep the last observed state while the workspace sleeps; opening the picker
+/// must not provision or start a workspace. Credentials never leave it.
+pub async fn available_chat_entries(st: &AppState, u: &AuthUser) -> anyhow::Result<Vec<Value>> {
+    let named = crate::provider_bridge::all_accounts(st, u.user.id).await?;
+    let key = format!("provider_picker:{}", u.user.id);
+    let saved: Option<Value> = sqlx::query_scalar("SELECT value FROM server_settings WHERE key=$1")
+        .bind(&key).fetch_optional(&st.db).await?;
+    let mut signed: std::collections::HashSet<String> = saved.clone()
+        .and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    if let Some(manager) = &st.sandboxes {
+        if let Some(h) = manager.connected(u.user.id).await? {
+            let mut accounts = Vec::new();
+            for p in crate::provider_bridge::SUBSCRIPTIONS {
+                accounts.push(Acct { p, label: None });
+                accounts.extend(named.iter().filter(|(np, l)| np == p && crate::provider_bridge::valid_account(l))
+                    .map(|(_, l)| Acct { p, label: Some(l.clone()) }));
+            }
+            let results = futures::future::join_all(accounts.iter().map(|a| async {
+                let (_, command, _) = commands(a.p);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(8),
+                    sh(&h, format!("{}{command}", a.env()), None, 6000)).await;
+                (a.id(), result)
+            })).await;
+            for (id, result) in results {
+                if let Ok(Ok((code, text))) = result {
+                    if signed_in_status(code, &text) { signed.insert(id); } else { signed.remove(&id); }
+                }
+            }
+            signed.retain(|id| accounts.iter().any(|a| a.id() == *id));
+            let value = json!(signed);
+            if saved.as_ref() != Some(&value) {
+                sqlx::query("INSERT INTO server_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
+                    .bind(&key).bind(value).execute(&st.db).await?;
+            }
+        }
+    }
+    let entries = crate::provider_bridge::chat_entries(std::env::var("HARNESS_ACCOUNT_MODELS").ok().as_deref(), &named);
+    Ok(filter_signed_in(entries, &signed))
+}
+
+fn signed_in_status(code: i32, text: &str) -> bool {
+    let lower = text.to_lowercase();
+    code == 0 && !["not logged in", "not signed in", "\"loggedin\": false", "\"loggedin\":false"]
+        .iter().any(|s| lower.contains(s))
+}
+
+fn filter_signed_in(entries: Vec<Value>, signed: &std::collections::HashSet<String>) -> Vec<Value> {
+    entries.into_iter().filter(|e| {
+        let p = e["provider"].as_str().unwrap_or("");
+        match e["subscription_account"].as_str() {
+            Some(a) => signed.contains(&format!("{p}.{a}")),
+            None => signed.iter().any(|a| a == p || a.starts_with(&format!("{p}."))),
+        }
+    }).collect()
 }
 
 /// GET /v1/providers: every subscription account (main, then named ones) and its sign-in state.
@@ -455,6 +511,21 @@ fn ensure_ok(code: i32, text: &str) -> ApiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_requires_sign_in_for_each_account() {
+        let entries = || crate::provider_bridge::chat_entries(None, &[("codex".into(), "work".into()), ("codex".into(), "empty".into())]);
+        assert!(filter_signed_in(entries(), &Default::default()).is_empty());
+        let signed = ["codex.work".to_string()].into_iter().collect();
+        let visible = filter_signed_in(entries(), &signed);
+        assert!(!visible.is_empty());
+        assert!(visible.iter().all(|e| e["provider"] == "codex"));
+        assert!(visible.iter().any(|e| e["subscription_account"] == "work"));
+        assert!(visible.iter().all(|e| e["subscription_account"] != "empty"));
+        assert!(!signed_in_status(0, r#"{"loggedIn":false}"#));
+        assert!(!signed_in_status(1, "Logged in"));
+        assert!(signed_in_status(0, "Logged in using ChatGPT"));
+    }
 
     #[test]
     fn finished_sign_in_screens_are_recognised() {

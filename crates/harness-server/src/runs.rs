@@ -757,7 +757,16 @@ async fn drive(state: AppState, mut spec: RunSpec, run: Arc<RunState>, recovery_
                             };
                             let Some((model, next_remote)) = next else { return Err(error); };
                             let previous = active_model.clone();
-                            let notice = format!("Switched from {} to {} after temporary model errors. Continuing from saved progress. This chat’s selected model remains {}.", crate::roles::label(&previous), crate::roles::label(&model), crate::roles::label(&selected_model));
+                            let mut next_label = crate::roles::label(&model);
+                            if next_remote.is_none() && crate::provider_bridge::chat_choice(&model).is_none() {
+                                if let Ok(catalog) = state.engine.models().await {
+                                    if let Some(name) = catalog["data"].as_array().into_iter().flatten()
+                                        .find(|m| m["id"] == model).and_then(|m| m["name"].as_str()) {
+                                        next_label = name.to_string();
+                                    }
+                                }
+                            }
+                            let notice = format!("Switched from {} to {} after temporary model errors. Continuing from saved progress. This chat’s selected model remains {}.", crate::roles::label(&previous), next_label, crate::roles::label(&selected_model));
                             let addition = format!("\n\n{notice}\n\n");
                             content.push_str(&addition);
                             let mut tx = db::tenant_tx(&state.db, spec.owner).await?;

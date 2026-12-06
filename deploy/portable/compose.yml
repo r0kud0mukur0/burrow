@@ -73,6 +73,7 @@ services:
       HARNESS_EGRESS_PROXY_URL: http://host.openshell.internal:3128
       HARNESS_EGRESS_MODE: allowlist
       ENGINE_BASE_URL: ${ENGINE_BASE_URL:-http://host.docker.internal:11434/v1}
+      ENGINE_API_KEY: ${ENGINE_API_KEY:-}
       RUST_LOG: harness=info
     extra_hosts: [host.docker.internal:host-gateway]
     volumes:

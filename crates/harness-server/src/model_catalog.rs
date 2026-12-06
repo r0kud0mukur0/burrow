@@ -154,7 +154,8 @@ fn entry_json(id: &str, admin: Option<&OfferedModel>, entry: Option<&Value>, pre
         // One name for the whole family: the first one the admin set, else the family's.
         Some(f) => {
             let set = f.variants.iter().find_map(|(v, _)| offered.models.iter().find(|m| m.id == *v).and_then(|m| m.name.clone()));
-            let base = set.unwrap_or_else(|| f.name.to_string());
+            let active_name = entry.filter(|e| e["active_model"].is_string()).and_then(listed_name);
+            let base = active_name.or(set).unwrap_or_else(|| f.name.to_string());
             match (efforts.len() < 2, admin_name.is_none(), effort_label(id)) {
                 (true, true, Some(l)) => format!("{base} {l}"),
                 _ => base,
@@ -163,7 +164,8 @@ fn entry_json(id: &str, admin: Option<&OfferedModel>, entry: Option<&Value>, pre
         None => admin_name.or_else(|| entry.and_then(listed_name)).unwrap_or_else(|| clean_name(id)),
     };
     let admin_group = |id: &str| offered.models.iter().find(|m| m.id == id).and_then(|m| m.group.clone());
-    let group = admin_group(id)
+    let group = entry.filter(|e| e["active_model"].is_string())
+        .and_then(|e| e["group"].as_str()).map(str::to_string).or_else(|| admin_group(id))
         .or_else(|| fam.and_then(|f| f.variants.iter().find_map(|(v, _)| admin_group(v))))
         .or_else(|| fam.map(|f| f.name.to_string()))
         .or_else(|| vendor_slug(id).map(vendor_label));
@@ -183,6 +185,9 @@ fn entry_json(id: &str, admin: Option<&OfferedModel>, entry: Option<&Value>, pre
     }
     if let Some(c) = entry.and_then(|e| e["context_length"].as_u64()) {
         v["context_length"] = json!(c);
+    }
+    if let Some(active) = entry.and_then(|e| e["active_model"].as_str()) {
+        v["active_model"] = json!(active);
     }
     v
 }
@@ -239,6 +244,19 @@ pub fn pick_default(data: &[Value], engine_default: Option<&str>, source: Source
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_effort_aliases_show_the_loaded_model() {
+        for (id, name) in [("qwen4", "Qwen4 (local)"), ("deepseek", "DeepSeek V4.1 Flash (local)")] {
+            let entries = ["deepseek-instant", "deepseek-deep"].map(|alias| json!({
+                "id":alias, "name":name, "group":"Local", "owned_by":"local", "active_model":id
+            }));
+            let p = json!({"data": entries});
+            let (data, _) = build(&p, &ModelsOffered::default(), Some("deepseek-deep"), &[], false);
+            assert!(data.iter().all(|m| m["name"] == name && m["group"] == "Local" && m["active_model"] == id));
+            assert_eq!(data[0]["efforts"], json!(["deepseek-instant", "deepseek-deep"]));
+        }
+    }
 
     fn provider(ids: &[&str]) -> Value {
         json!({ "object": "list", "data": ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>() })

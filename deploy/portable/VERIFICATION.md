@@ -38,3 +38,25 @@ The original Proxmox backend remains available for existing installations.
 Docker-specific project builds require a separate authorized CI runner; coding
 workspaces receive no Docker socket. Browser isolation is provided by OpenShell,
 not Chromium's nested Linux sandbox. See README.md for backup and restore scope.
+
+## Local model connection and picker follow-up
+
+The existing engine-key mount now has an explicit `ENGINE_KEY_FILE` setting.
+A temporary chat through the deployed Burrow API completed with a real local
+model reply. Its test session was removed and its chat deleted afterward.
+
+The optional local gateway now discovers the active model for display while
+preserving existing effort aliases. A separate canary verified real Qwen4
+responses in both streaming and non-streaming modes; a mock upstream verified
+Qwen4/DeepSeek changes, authentication rejection and unavailable-model errors.
+Deploying the gateway did not restart or switch the inference engine.
+
+The live model catalogue showed Qwen4 in the Local group, retained signed-in
+Claude and Codex accounts, and omitted unsigned-in Kimi. The picker retains
+the last observed sign-in state while a workspace sleeps and rechecks it when
+connected; token expiry can still require signing in again.
+
+Checks passed: 3 gateway unit tests, 11 model-catalogue/provider-auth unit tests,
+1 model API test against disposable PostgreSQL, 106 web tests and 19 exporter
+tests. Two optional web skill-catalogue checks were skipped because their
+external catalogue was not installed.

@@ -35,6 +35,13 @@ for backups; do not put live SQLite state on an unverified network filesystem.
 
 The local model remains a separate service. Configure its endpoint with
 `ENGINE_BASE_URL`; installing Burrow does not install or modify that service.
+If that endpoint requires authentication, set `ENGINE_API_KEY` in the private
+deployment `.env` and recreate the Burrow service. Existing deployments that
+mount a key file must also set `ENGINE_KEY_FILE` to its path inside the container.
+Mounting the file alone does not configure authentication.
+For an engine that switches between local models, see the optional
+[local inference gateway](../local-gateway/README.md). Model switching stays
+under the engine admin's control; Burrow uses the currently loaded model.
 
 ## Security and behavior
 
