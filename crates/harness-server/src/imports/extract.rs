@@ -170,7 +170,7 @@ pub fn cli_prompt(text: &str) -> String {
 /// Backup when the local model fails: Claude, then Codex, with the owner's own
 /// sign-in, in consult mode (no tools). Returns the mentions and who answered.
 pub async fn cloud_mentions(st: &AppState, owner: uuid::Uuid, text: &str, regex_found: &[Mention]) -> anyhow::Result<(Vec<Mention>, &'static str)> {
-    let targets = crate::provider_bridge::import_fallback(std::env::var("HARNESS_IMPORT_CLOUD_FALLBACK").ok().as_deref())?;
+    let targets = crate::provider_bridge::import_fallback(crate::server_config::var("HARNESS_IMPORT_CLOUD_FALLBACK").ok().as_deref())?;
     anyhow::ensure!(!targets.is_empty(), "no cloud backup configured");
     let prompt = cli_prompt(text);
     let mut failures = vec![];

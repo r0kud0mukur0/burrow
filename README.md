@@ -58,7 +58,7 @@ Use a dedicated **x86_64 Linux host** with Docker Engine, Docker Compose, **Land
 
 4. Open `http://127.0.0.1:3100` on the host and sign in. For a remote host, use an SSH tunnel or an authenticated TLS reverse proxy. The default install binds the web service to loopback.
 
-5. Configure a cloud provider in Settings, or configure `ENGINE_BASE_URL` for a separate local model. Link WhatsApp from Settings by scanning the QR code with the registered phone.
+5. Configure a cloud provider in Settings, or use **Settings → Admin → Server configuration → Local AI** for a separate local model. Saved server settings apply after a restart. Link WhatsApp from Settings by scanning the QR code with the registered phone.
 
 See the [Docker/OpenShell guide](deploy/portable/README.md) for storage, network policy, backups and migration. The [existing Compose guide](docs/SELF_HOSTING.md) covers the original deployment without OpenShell.
 
@@ -78,6 +78,7 @@ See the [Docker/OpenShell guide](deploy/portable/README.md) for storage, network
 - [Optional local inference gateway](deploy/local-gateway/README.md): authentication and accurate model names when an admin switches a single-slot local engine.
 - [User guide](docs/USER_GUIDE.md): using Burrow day to day on the web, iPhone and CLI.
 - [Self-hosting and configuration](docs/SELF_HOSTING.md): Docker Compose install, engines, configuration reference, backups.
+- [Admin server configuration](docs/server-configuration.md): editable local AI and server defaults, encrypted keys, restart behavior, deployment-managed settings, and chat archive controls.
 - [Deploying on Proxmox VE](docs/DEPLOY_PROXMOX.md): a step-by-step home-server install in a VM, with optional sandboxes.
 - [Deploying on DigitalOcean](docs/DEPLOY_DIGITALOCEAN.md): a cloud Droplet for a personal server or a public demo.
 - [Reaching Burrow from outside your network](docs/REMOTE_ACCESS.md): Cloudflare Tunnel and Access, Tailscale, public HTTPS.

@@ -36,7 +36,7 @@ pub struct MediaMeta {
 }
 
 fn data_dir() -> PathBuf {
-    std::env::var("HARNESS_DATA_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| "data".into())
+    crate::server_config::var("HARNESS_DATA_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| "data".into())
 }
 
 fn dir(st: &AppState, owner: Uuid) -> PathBuf {
@@ -92,7 +92,7 @@ pub fn meta(st: &AppState, owner: Uuid, id: Uuid) -> Option<MediaMeta> {
 }
 
 pub fn vision_model() -> Option<String> {
-    std::env::var("HARNESS_VISION_MODEL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    crate::server_config::var("HARNESS_VISION_MODEL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 pub const VISION_PROMPT: &str = "Transcribe all readable text in this screenshot exactly, including links, package names, \

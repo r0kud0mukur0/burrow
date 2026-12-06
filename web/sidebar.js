@@ -329,7 +329,7 @@ export class Sidebar {
       }
     });
     add('Share link', () => shareDialog(conversation));
-    add('Archive', () => this.archive(conversation));
+    add(conversation.archived ? 'Restore' : 'Archive', () => this.archive(conversation));
     add('Delete', () => this.delete(conversation), true);
     menu.anchor = anchor;
     menu.conversationId = conversation.id;
@@ -424,10 +424,10 @@ export class Sidebar {
 
   async archive(conversation) {
     try {
-      await request(`/v1/conversations/${conversation.id}`, { method: 'PATCH', body: { archived: true } });
+      await request(`/v1/conversations/${conversation.id}`, { method: 'PATCH', body: { archived: !conversation.archived } });
       this.remove(conversation.id);
       this.callbacks.onArchived?.(conversation.id);
-      toast('Archived', 'info');
+      toast(conversation.archived ? 'Restored' : 'Archived', 'info');
     } catch (error) {
       toast(error.message || "Can't reach the server");
     }

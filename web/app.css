@@ -476,6 +476,9 @@ p, .answer { text-wrap: pretty; }
 .settings-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 8px 0; }
 .settings-row .label { color: var(--text-soft); font-size: 0.875rem; }
 .settings-row .value { min-width: 0; text-align: end; overflow-wrap: anywhere; }
+.server-setting-row { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.server-setting-row .card-row-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.server-setting-row button { flex-shrink: 0; }
 .settings-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .settings-form .field { margin-bottom: 0; }
 .settings-form .btn, .settings-form .form-error { grid-column: 1 / -1; justify-self: start; }

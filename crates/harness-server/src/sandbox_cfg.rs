@@ -34,7 +34,7 @@ pub struct SandboxSettings {
 }
 
 fn env_opt(key: &str) -> Option<String> {
-    std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    crate::server_config::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 impl SandboxSettings {
@@ -82,7 +82,7 @@ impl SandboxExt {
     pub fn exec_env(&self, owner: uuid::Uuid) -> Vec<(String, String)> {
         if self.egress.is_none() { return Vec::new(); }
         let mut proxy = self.settings.egress_proxy_url.clone();
-        if std::env::var("HARNESS_WORKSPACE_BACKEND").as_deref() == Ok("openshell") {
+        if crate::server_config::var("HARNESS_WORKSPACE_BACKEND").as_deref() == Ok("openshell") {
             let Some(sealer) = &self.sealer else { return Vec::new() };
             let Ok(mut url) = url::Url::parse(&proxy) else { return Vec::new() };
             if url.set_username(&owner.to_string()).is_err() || url.set_password(Some(&sealer.proxy_token(owner))).is_err() { return Vec::new(); }

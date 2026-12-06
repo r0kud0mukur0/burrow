@@ -37,10 +37,10 @@ pub fn secret_name(server: &str) -> String {
 /// Where the provider sends the browser back to: `HARNESS_PUBLIC_URL`, else the
 /// LAN domain the server already has a certificate for.
 pub fn redirect_uri() -> Option<String> {
-    let origin = std::env::var("HARNESS_PUBLIC_URL")
+    let origin = crate::server_config::var("HARNESS_PUBLIC_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HARNESS_LAN_DOMAIN").ok().filter(|s| !s.trim().is_empty()).map(|d| format!("https://{}", d.trim())))?;
+        .or_else(|| crate::server_config::var("HARNESS_LAN_DOMAIN").ok().filter(|s| !s.trim().is_empty()).map(|d| format!("https://{}", d.trim())))?;
     Some(format!("{}{CALLBACK_PATH}", origin.trim().trim_end_matches('/')))
 }
 

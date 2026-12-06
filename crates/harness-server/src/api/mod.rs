@@ -116,6 +116,7 @@ fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/me/tool-approvals", get(crate::tool_policy::get).put(crate::tool_policy::put))
         .route("/v1/conversations/{id}/tool-approvals", get(crate::tool_policy::conversation_get).put(crate::tool_policy::conversation_put))
         .route("/v1/admin/settings/tool-approvals", get(crate::tool_policy::admin_get).put(crate::tool_policy::admin_put))
+        .route("/v1/admin/settings/server", get(crate::server_config::get).put(crate::server_config::put))
         .route("/v1/conversations/{id}/knowledge", get(crate::context::chat_knowledge).post(crate::context::add_chat_knowledge))
         .route("/v1/conversations/{id}/knowledge/{pin}", delete(crate::context::remove_chat_knowledge))
         .route("/v1/projects/{id}/knowledge", get(crate::context::project_knowledge).post(crate::context::add_project_knowledge))

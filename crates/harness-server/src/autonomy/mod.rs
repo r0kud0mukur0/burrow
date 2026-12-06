@@ -121,11 +121,11 @@ impl RunCtx {
 }
 
 fn env_num<T: std::str::FromStr>(key: &str, default: T) -> T {
-    std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    crate::server_config::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
 fn env_str(key: &str, default: &str) -> String {
-    std::env::var(key)
+    crate::server_config::var(key)
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| default.to_string())

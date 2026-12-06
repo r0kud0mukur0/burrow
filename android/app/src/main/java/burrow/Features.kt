@@ -213,15 +213,18 @@ private fun resourceTitle(row: JSONObject) = row.text("name", row.text("title", 
 }
 
 @Composable fun SettingsScreen(model: BurrowModel, state: UiState, open: (ResourceSpec) -> Unit) {
+    var serverConfiguration by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf(false) }; var logout by remember { mutableStateOf(false) }
     var deletion by remember { mutableStateOf(false) }; var confirmation by remember { mutableStateOf("") }
     var instructions by remember { mutableStateOf<String?>(null) }; var editInstructions by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) model.registerPush() }
     if (password) { PasswordPage(model) { password = false }; return }
+    if (serverConfiguration && state.user?.text("role") == "admin") { ServerConfigurationScreen(model) { serverConfiguration = false }; return }
     Column {
         Heading("Settings")
         LazyColumn(contentPadding = PaddingValues(16.dp)) {
+            if (state.user?.text("role") == "admin") item { ListItem(headlineContent = { Text("Server configuration") }, supportingContent = { Text("Admin · Local AI, service addresses and run limits") }, modifier = Modifier.clickable { serverConfiguration = true }) }
             item { Text(state.user?.text("name").orEmpty(), style = MaterialTheme.typography.titleLarge); Text(state.user?.text("email").orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.height(20.dp)) }
             items(listOf(cloudApis, roles, credentials)) { spec -> ListItem(headlineContent = { Text(spec.title) }, trailingContent = { Icon(Icons.Outlined.ChevronRight, null) }, modifier = Modifier.clickable { open(spec) }) }
             item { ListItem(headlineContent = { Text("Custom instructions") }, modifier = Modifier.clickable { model.action { instructions = it.call("v1/me/instructions").text("instructions"); editInstructions = true } }) }

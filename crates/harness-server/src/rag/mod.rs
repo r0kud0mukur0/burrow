@@ -53,13 +53,13 @@ impl RagConfig {
     /// `HARNESS_RAG_TOP_K` (8), `HARNESS_RAG_FULL_CONTEXT_CHARS` (24000).
     pub fn from_env() -> anyhow::Result<Self> {
         let num = |k: &str, d: usize| -> anyhow::Result<usize> {
-            match std::env::var(k).ok().filter(|v| !v.trim().is_empty()) {
+            match crate::server_config::var(k).ok().filter(|v| !v.trim().is_empty()) {
                 Some(v) => v.trim().parse().with_context(|| format!("{k} must be a number")),
                 None => Ok(d),
             }
         };
         Ok(Self {
-            data_dir: std::env::var("HARNESS_DATA_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| "data".into()),
+            data_dir: crate::server_config::var("HARNESS_DATA_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| "data".into()),
             max_upload_bytes: num("HARNESS_MAX_UPLOAD_MB", 25)?.checked_mul(1024 * 1024).filter(|n| *n > 0 && *n <= usize::MAX - 1024 * 1024).context("HARNESS_MAX_UPLOAD_MB is out of range")?,
             top_k: num("HARNESS_RAG_TOP_K", 8)? as i64,
             full_context_chars: num("HARNESS_RAG_FULL_CONTEXT_CHARS", 24_000)?,
@@ -175,13 +175,13 @@ impl Rag {
     /// From the environment. `HARNESS_RAG=0` turns files and retrieval off;
     /// `HARNESS_EMBEDDER=hashing` swaps the model for a test embedding.
     pub fn from_env(db: PgPool) -> anyhow::Result<Option<Arc<Self>>> {
-        if std::env::var("HARNESS_RAG").as_deref() == Ok("0") {
+        if crate::server_config::var("HARNESS_RAG").as_deref() == Ok("0") {
             return Ok(None);
         }
         let cfg = RagConfig::from_env()?;
         std::fs::create_dir_all(cfg.data_dir.join("files"))
             .with_context(|| format!("creating {}", cfg.data_dir.join("files").display()))?;
-        let embedder = match std::env::var("HARNESS_EMBEDDER").as_deref() {
+        let embedder = match crate::server_config::var("HARNESS_EMBEDDER").as_deref() {
             Ok("hashing") => Embedder::hashing(),
             _ => Embedder::bert(cfg.data_dir.join("models").join("multilingual-e5-small")),
         };
