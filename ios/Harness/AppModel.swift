@@ -50,6 +50,24 @@ final class AppModel {
 
     private(set) var user: User?
     private(set) var models: [ModelInfo] = []
+    private(set) var modelsLoaded = false
+    private var acceptedAIScope = UserDefaults.standard.string(forKey: "aiConsentScopeV2") ?? ""
+    var aiServices: [String] {
+        Array(Set(models.map { model in
+            let service = [model.group, model.provider].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
+            return service.isEmpty ? model.id : service
+        })).sorted()
+    }
+    private var aiScope: String {
+        AIConsent.scope(server: sessionServerURL ?? "", user: user?.id ?? "", services: aiServices)
+    }
+    var aiConsentAccepted: Bool { user != nil && modelsLoaded && acceptedAIScope == aiScope }
+    func acceptAIConsent() {
+        guard user != nil, modelsLoaded else { return }
+        acceptedAIScope = aiScope
+        UserDefaults.standard.set(acceptedAIScope, forKey: "aiConsentScopeV2")
+        syncShareCredentials()
+    }
     private(set) var allModels: [ModelInfo]?
     /// Why the local models are missing from the list, when the engine is down.
     private(set) var modelsNote: String?
@@ -119,7 +137,7 @@ final class AppModel {
 
     /// Give the share extension the current session (or take it away after sign-out).
     func syncShareCredentials() {
-        ShareCredentials.save(client?.credentials)
+        ShareCredentials.save(aiConsentAccepted ? client?.credentials : nil)
     }
 
     /// An import opened from the share extension (`burrow://import/<id>`).
@@ -288,6 +306,7 @@ final class AppModel {
         sessionServerURL = nil
         user = nil
         models = []
+        modelsLoaded = false
         allModels = nil
         defaultModel = ""
         pendingConversation = nil
@@ -345,6 +364,8 @@ final class AppModel {
             guard self.client?.credentials == client.credentials else { return }
             // Keep the server's order: it already lists the default and effort families sensibly.
             models = list.data
+            modelsLoaded = true
+            syncShareCredentials()
             modelsNote = list.engineError.map { "\($0) Claude and Codex still answer, using your own sign-in." }
             allModels = nil
             if let d = list.default, !d.isEmpty { defaultModel = d }

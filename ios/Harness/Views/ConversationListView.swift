@@ -437,14 +437,20 @@ struct ConversationListView: View {
 
     private func chatLinks(_ chats: [Conversation]) -> some View {
         ForEach(chats) { c in
+            let isSelected = horizontalSizeClass != .compact && selection == c.id
             NavigationLink(value: c.id) {
                 let layout = dynamicTypeSize.isAccessibilitySize
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                     : AnyLayout(HStackLayout(spacing: 8))
                 layout {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(c.displayTitle).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                        if !compact && horizontalSizeClass != .compact { Text(app.label(for: c.model)).font(.caption).foregroundStyle(.secondary) }
+                        Text(c.displayTitle)
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        if !compact && horizontalSizeClass != .compact {
+                            Text(app.label(for: c.model)).font(.caption)
+                                .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                        }
                     }
                     if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 0) }
                     ChatRunBadge(conversationId: c.id)
@@ -466,7 +472,7 @@ struct ConversationListView: View {
                 Button("Select", systemImage: "checkmark.circle") { selecting = true; selectedChats = [c.id] }
                 Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
             }
-            .listRowBackground(Color.clear)
+            .listRowBackground(isSelected ? HarnessPalette.green : Color.clear)
         }
     }
 

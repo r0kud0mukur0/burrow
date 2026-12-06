@@ -57,7 +57,7 @@ The app works without Firebase configuration; Inbox remains available while sign
 4. Rebuild the app with its Firebase client configuration, install it and choose **Settings → Enable notifications**. On Android 13+ grant the system permission. FCM requires compatible Google Play services.
 5. Verify an approval and a failed-chat alert while the app is in the background. Check tapping routes to the correct chat, signing out suppresses notifications, and switching accounts does not deliver the previous account's alerts. Push payloads contain identifiers and generic update text, not conversation content.
 
-Live FCM delivery cannot be validated until these accounts and credentials exist. The server tests verify case-sensitive Android tokens, validation and account isolation; they do not prove Google delivery.
+The server tests verify case-sensitive Android tokens, validation and account isolation; they do not prove Google delivery. `LivePushTest` is an opt-in check for a signed-out disposable emulator with Firebase configured and notification permission granted. It is skipped by ordinary test runs. Run it with instrumentation argument `livePush=true`; it writes a temporary private `files/live-push-ready.json` containing the device token, then waits up to 90 seconds for a real data-only FCM message. Send `owner_id` from that file, `conversation_id=test-chat`, and `inbox_id=test-delivery` to that token. The test checks notification display, route parsing, wrong-account suppression and sign-out suppression, then removes its temporary session and token file. It does not verify a physical tap or replace testing the server's full approval/failure delivery flow. Never put a server key in the test APK.
 
 ## Release checks
 
